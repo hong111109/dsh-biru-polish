@@ -39,7 +39,7 @@ window.__ModuleLoader__.load({
     // 四种付费模式共用同一条回复的锁。仅记会话和消息，不保留正文、账号或账单。
     const inFlight = new Set()
     const submitted = new Set()
-    const sourceKey = (sessionId, messageId) => JSON.stringify([sessionId, messageId])
+    const sourceKey = (sessionId, messageId) => JSON.stringify([sessionId, messageId?.split('~')[0]])
     const paidMode = mode => /^(polish|plus)-(article|novel)$/.test(mode)
     function mayHaveRun(result) {
       if (result?.status === 'confirm') return false
@@ -109,20 +109,123 @@ window.__ModuleLoader__.load({
     function closePop() {
       cancelClosePop()
       if (!pop.open) return
+      pop.raw = null
+      pop.range = null
+      pop.editing = false
       pop.anchor = null
       pop.open = false
       notifyPop()
     }
 
-    /**
-     * 在按钮上方展开浮板。
-     * @param {string|null} sessionId - 会话
-     * @param {string} messageId - 这条回复
-     * @param {HTMLElement} anchor - 触发按钮
-     * @returns {void}
-     */
-    function openPop(sessionId, messageId, anchor) {
+    // Inline copy of lib/range.js for the standalone DSH Client factory.
+    function detectRange(text) {
+      const manual = { start: 0, end: 0, kind: 'manual' };
+      if (typeof text !== 'string' || !text.trim()) return manual;
+      const lines = [];
+      for (const match of text.matchAll(/[^\r\n]+/g)) {
+        const raw = match[0].trim();
+        if (!raw) continue;
+        const label = raw.replace(/^[#>*_【\s]+/, '').replace(/[*_】]/g, '').trim();
+        const rule = /^(?:-{3,}|\*{3,}|_{3,}|—{3,})$/.test(raw);
+        const list = /^(?:[-*+•]\s+|\d+[.、)）]\s*|[一二三四五六七八九十]+、)/.test(raw);
+        if (/^(?:`{3}|~{3}|(?:const|let|var|function|import|export|def|class)\s+\w|\|?\s*:?-{3,}:?\s*\|)/.test(raw)) return manual;
+        if (/^(?:第?[一二三四五六七八九十\d]+[稿版篇]|(?:版本|稿件|方案|文稿|正文|改写稿)\s*[一二三四五六七八九十\dAB甲乙]+(?=[\s：:、.（(\-]|$)(?!\s*字)|[AB甲乙][稿版]|原文[：:]?$|.{0,16}[两二三多2-9](?:个版本|篇稿件|版稿子|份稿件))/.test(label)) return manual;
+        lines.push({ raw, label, rule, list, start: match.index, end: match.index + match[0].length });
+      }
+      const titleOptions = /^(?:标题(?:建议|推荐|备选|候选|方案|选项)|(?:建议|备选|候选|推荐)标题)/;
+      const intro = /^(?:好的[，。！ ]*)?(?:以下|下面|这是|这里是).{0,32}(?:正文|文章|稿件|成稿|改写稿|小说|文案|标题|版本).{0,12}[：:]$/;
+      const body = /^(?:文章|小说|文稿|改写后|润色后)?正文\s*[：:]?$/;
+      const outro = /^(?:(?:修改|改写|润色|写作|创作|补充|编辑|附加|发布|使用)?说明(?:和链接|与链接)?|(?:参考|相关|附上|原文|下载|资料)?链接|参考资料|参考来源|参考文献|修改要点|修改建议|备注|附注|字数|来源)(?:\s|[：:]|$)|^(?:如果你(?:还)?(?:需要|希望|想)|如有需要|如需进一步|我还可以|这一版我|这版我)/;
+      const link = /^(?:[-*+]\s*)?(?:https?:\/\/|\[.+?\]\([^)]+\))/;
+      const fileNote = /^(?:成稿文件|文件|其他|附件|文档|保存路径)\s*[：:]/;
+      let first = 0, last = lines.length;
+      const divider = lines.findIndex(l => l.rule);
+      const front = divider > 0 ? lines.slice(0, divider) : [];
+      const delivery = front.some(l => /^标题\s*[：:]/.test(l.label)) &&
+        front.some(l => /^(?:选题.*(?:完成|成稿)|正文.{0,20}字|字数\s*[：:])/.test(l.label));
+      const markers = lines.flatMap((line, i) => body.test(line.label) ? [i] : []);
+      if (markers.length > 1) return manual;
+      if (delivery && (!markers.length || markers[0] <= divider)) {
+        first = divider + 1;
+      } else if (markers.length) {
+        first = markers[0] + 1;
+        if (markers[0] && !titleOptions.test(lines[0].label) && lines.slice(0, markers[0]).some(l => /[。！？]/.test(l.raw) && !l.list && !intro.test(l.label))) return manual;
+      } else if (titleOptions.test(lines[0].label) || (intro.test(lines[0].label) && /标题/.test(lines[0].label))) {
+        if (divider < 0 || lines.slice(1, divider).some(l => !l.list && /[。！？].+[。！？]/.test(l.raw))) return manual;
+        first = divider + 1;
+      } else if (intro.test(lines[0].label)) {
+        first = 1;
+      }
+      while (first < last && lines[first].rule && first > 0) first++;
+      for (let i = first; i < last; i++) {
+        const { label, raw, rule } = lines[i];
+        if (rule) continue;
+        if (intro.test(label) || titleOptions.test(label)) return manual;
+        if (outro.test(label) || link.test(raw) || (lines[i - 1]?.rule && (fileNote.test(label) || /\[[^\]]+\]\([^)]+\)/.test(raw)))) {
+          if (i === first || (link.test(raw) && lines.slice(i).some(l => !link.test(l.raw) && !l.rule))) return manual;
+          last = i;
+          while (last > first && lines[last - 1].rule) last--;
+          break;
+        }
+      }
+      const selected = lines.slice(first, last);
+      let prose = 0, listed = 0, titles = 0, sectionLength = 0;
+      for (const { raw, rule, list } of selected) {
+        if (rule) {
+          if (!sectionLength) return manual;
+          sectionLength = 0;
+        } else if (list) listed += raw.length;
+        else if (/^#\s/.test(raw) && !/^#\s+第.+[章节卷回]/.test(raw)) titles++;
+        else if (/[。！？….!?]/.test(raw)) {
+          prose += raw.length;
+          sectionLength += raw.length;
+        }
+      }
+      if (titles > 1 || !sectionLength || prose < 12 || listed >= prose) return manual;
+      if (!first && last === lines.length) return { start: 0, end: text.length, kind: 'full' };
+      return { start: lines[first].start, end: lines[last - 1].end, kind: 'body' };
+    }
+    const rangeCount = text => Array.from(text.trim().normalize('NFC')).length
+    // Textarea offsets use LF even when the original message uses CRLF.
+    function editorOffset(raw, index) {
+      return raw.slice(0, index).replace(/\r\n/g, '\n').length
+    }
+    function sourceOffset(raw, index) {
+      for (const match of raw.matchAll(/\r\n/g)) {
+        if (match.index >= index) break
+        index++
+      }
+      return index
+    }
+    function wanted(raw, anchor, nodes, messageId) {
+      const sel = anchor.ownerDocument.getSelection()
+      const selection = sel?.toString().trim()
+      if (!selection) return detectRange(raw)
+      const node = sel.anchorNode
+      const block = (node?.nodeType === 1 ? node : node?.parentElement)?.closest('[data-chat-node-key]')
+      if (!block?.contains(sel.focusNode) || nodes?.get(block.dataset.chatNodeKey)?.data?.finalNode?.messageId !== messageId) {
+        return { kind: 'manual', start: 0, end: 0 }
+      }
+      const start = raw.indexOf(selection)
+      if (start >= 0 && start === raw.lastIndexOf(selection)) return { kind: 'selected', start, end: start + selection.length }
+      return { kind: 'manual', start: 0, end: 0 }
+    }
+    async function submitRange(props, mode, snapshot) {
+      const { raw, range, sessionId, messageId } = snapshot
+      try {
+        const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
+        const digest = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,'0')).join('')
+        await props.runMode(mode, sessionId, `${messageId}~${range.start}:${range.end}:${digest}`)
+      } catch { props.notify(props.tr('range.unavailable')) }
+    }
+    function openPop(sessionId, messageId, anchor, raw, nodes) {
       if (returningFocus || panel.open) return
+      if (!pop.open || pop.anchor !== anchor) {
+        if (raw === undefined) return
+        pop.raw = raw
+        pop.range = wanted(raw, anchor, nodes, messageId)
+        pop.editing = false
+      }
       const rect = anchor.getBoundingClientRect()
       pop.anchor = anchor
       cancelClosePop()
@@ -143,7 +246,7 @@ window.__ModuleLoader__.load({
     function scheduleClosePop() {
       cancelClosePop()
       pop.timer = setTimeout(() => {
-        if (!document.activeElement?.closest('.biru-pop') && document.activeElement !== pop.anchor) closePop()
+        if (!pop.editing && !document.activeElement?.closest('.biru-pop') && document.activeElement !== pop.anchor) closePop()
       }, 180)
     }
 
@@ -358,6 +461,12 @@ window.__ModuleLoader__.load({
 .biru-pop,.biru-veil{pointer-events:auto}
 .biru-pop button:focus-visible{outline:2px solid var(--seal);outline-offset:1px}
 .biru-panel :is(button,summary,a,input):focus-visible,.biru-unified-auth :is(button,summary,a,input):focus-visible{outline:2px solid var(--dsw-alias-label-primary);outline-offset:2px}
+.biru-scope{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:13px;color:var(--ink);border-bottom:1px solid color-mix(in srgb,var(--ink) 12%,transparent);padding:0 4px 5px;margin-bottom:6px}
+.biru-scope button,.biru-range-edit button{border:0;background:transparent;color:var(--seal);font:inherit;font-weight:600;cursor:pointer;padding:6px 2px;white-space:nowrap}
+.biru-scope button:disabled{opacity:.45;cursor:default}
+.biru-range-edit{font-size:13px;color:var(--muted)}
+.biru-range-edit textarea{display:block;box-sizing:border-box;width:100%;height:min(38vh,288px);resize:none;background:var(--paper);color:var(--ink);font:inherit;line-height:1.65;border:1px solid var(--muted);border-radius:7px;padding:8px;margin-top:6px;user-select:text;outline-color:var(--seal)}
+.biru-range-edit textarea::selection{background:color-mix(in srgb,var(--seal) 28%,var(--paper));color:var(--ink)}
 .biru-pop-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
 .biru-pop-col{font-family:inherit;font-size:12px;font-weight:600;line-height:20px;text-align:center;color:var(--muted)}
 .biru-pop-cell,.biru-pop-account{position:static;display:grid;place-items:center;box-sizing:border-box;
@@ -809,6 +918,18 @@ dialog.biru-veil::backdrop{background:transparent}
       'pop.article': '文章',
       'pop.novel': '小说',
       'pop.account': '账号与设置',
+      'range.body': '正文',
+      'range.full': '整条回复',
+      'range.selected': '已选',
+      'range.manual': '请选择正文',
+      'range.adjust': '调整范围',
+      'range.done': '用这段',
+      'range.reset': '恢复自动识别',
+      'range.help': '拖选要处理的正文，至少 20 字。',
+      'range.count': '{n} 字',
+      'range.unavailable': '正文不可用，请刷新后重选。',
+      'range.enhanced': '会话模型脱水完成，笔润服务未能交付成稿。原回复已保留。',
+      'range.source': '原稿范围 · {n} 字',
       'bar.left': '剩余',
       'bar.chars': '字',
       'pay.planLocale': 'zh',
@@ -909,7 +1030,9 @@ dialog.biru-veil::backdrop{background:transparent}
       'mode.polishNovel': '小说润色',
       'mode.plusArticle': '文章增强润色',
       'mode.plusNovel': '小说增强润色',
-      'card.running': '处理中',
+      'card.running': '正在核对额度',
+      'card.dryCount': '正在脱水 · 已生成 {n} 字', 'card.dry': '正在脱水', 'card.polish': '正在润色', 'card.queue': '排队中 · 前面 {n} 单',
+      'card.live': '已收到 {n} 字 · 未完成',
       'card.done': '已完成',
       'card.failed': '未完成',
       'card.cancelled': '已取消',
@@ -934,7 +1057,7 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.toDraft': '替换输入框',
       'card.retry': '再来一次',
       'card.close': '收起',
-      'card.freeMeter': '会话模型 · {tokens} tokens',
+      'card.freeMeter': '会话模型输入与输出合计 · {tokens} tokens',
       'card.freeMeterNoUsage': '会话模型 · tokens 暂不可查',
       'card.paidMeter': '笔润实扣 {charged} 字',
       'card.nearUnchanged': '几乎原样',
@@ -1126,6 +1249,18 @@ dialog.biru-veil::backdrop{background:transparent}
       'pop.article': 'Post',
       'pop.novel': 'Novel',
       'pop.account': 'Account and settings',
+      'range.body': 'Body',
+      'range.full': 'Full reply',
+      'range.selected': 'Selection',
+      'range.manual': 'Select manuscript',
+      'range.adjust': 'Adjust',
+      'range.done': 'Use selection',
+      'range.reset': 'Reset',
+      'range.help': 'Select at least 20 characters.',
+      'range.count': '{n} chars',
+      'range.unavailable': 'Reload to select text.',
+      'range.enhanced': 'First pass complete. Biru could not deliver the final text. Your reply is intact.',
+      'range.source': 'Source · {n} chars',
       'bar.left': 'Left',
       'bar.chars': 'chars',
       'pay.planLocale': 'en',
@@ -1236,7 +1371,9 @@ dialog.biru-veil::backdrop{background:transparent}
       'mode.polishNovel': 'Polish novel',
       'mode.plusArticle': 'Deep polish post',
       'mode.plusNovel': 'Deep polish novel',
-      'card.running': 'Working',
+      'card.running': 'Checking quota',
+      'card.dryCount': 'Condensing · {n} characters', 'card.dry': 'Condensing', 'card.polish': 'Polishing', 'card.queue': 'Queued · {n} ahead',
+      'card.live': '{n} characters · In progress',
       'card.done': 'Done',
       'card.failed': 'Not finished',
       'card.cancelled': 'Cancelled',
@@ -1323,9 +1460,12 @@ dialog.biru-veil::backdrop{background:transparent}
       useLayoutEffect(() => () => {
         if (pop.messageId === messageId && pop.sessionId === sessionId) closePop()
       }, [messageId, sessionId])
-      if (!messageId) return null
       const expanded = popState.open && popState.messageId === messageId && popState.sessionId === sessionId
-      const expand = event => openPop(sessionId, messageId, event.currentTarget)
+      const nodes = props.useChat?.(state => state.nodes)
+      const raw = props.useChat?.(state => state.legacy?.nodes?.findLast(n => n.kind === 'assistant' && n.messageId === messageId)
+        ?.blocks?.filter(b => b.kind === 'text').map(b => b.text).join('\n')) ?? ''
+      if (!messageId) return null
+      const expand = event => openPop(sessionId, messageId, event.currentTarget, raw, nodes)
       const enter = event => {
         if (event.nativeEvent.pointerType === 'touch') {
           expand(event)
@@ -1450,7 +1590,7 @@ dialog.biru-veil::backdrop{background:transparent}
           try {
             const result = await authCall('settlement', key)
             if (!live()) return
-            if (result.generation !== key.generation || (result.status === 'settled' && result.recordId !== 'polish:' + requestId)) {
+            if (result.generation !== key.generation || (result.status === 'settled' && result.recordId !== 'polish:' + requestId && !/^api:\d+$/u.test(result.recordId))) {
               setLookup({ ...key, note: 'checkFailed' })
               return
             }
@@ -1479,7 +1619,7 @@ dialog.biru-veil::backdrop{background:transparent}
           if (value?.generation === generation && value.requestId === requestId &&
               ((value.status === 'captured' && value.chargedChars === chars) || value.status === 'released')) {
             const captured = value.status === 'captured'
-            setLookup({ ...key, result: { status: 'settled', recordId: 'polish:' + requestId,
+            setLookup({ ...key, result: { status: 'settled', recordId: undefined,
               chargedChars: captured ? chars : 0, chargeReason: captured ? 'charged' : 'released' } })
             void reload()
           } else setLookup({ ...key, note: value?.status === 'unavailable' ? 'ackClosed' : 'ackUnknown' })
@@ -1490,6 +1630,38 @@ dialog.biru-veil::backdrop{background:transparent}
         }
       }
       return { current, check, manual, acknowledge }
+    }
+
+    // Match the web editor's pumpTick. Historical cards and reduced motion render immediately.
+    function useStreamText(key, active, text) {
+      const cursor = useRef({ key, animate: active, count: 0, high: 0 })
+      const [visible, setVisible] = useState(null)
+      useLayoutEffect(() => {
+        if (cursor.current.key !== key) cursor.current = { key, animate: active, count: 0, high: 0 }
+        const state = cursor.current
+        if (!state.animate || !text || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          setVisible(null)
+          if (!active) state.animate = false
+          return
+        }
+        const chars = Array.from(text)
+        state.high = Math.max(state.high, chars.length - state.count)
+        const step = Math.ceil(Math.max(80, state.high / 0.6) * 0.04)
+        let timer
+        function tick() {
+          state.count = Math.min(state.count + step, chars.length)
+          if (state.count === chars.length) {
+            if (!active) state.animate = false
+            setVisible(null)
+          } else {
+            setVisible(chars.slice(0, state.count).join(''))
+            timer = setTimeout(tick, 40)
+          }
+        }
+        tick()
+        return () => clearTimeout(timer)
+      }, [key, active, text])
+      return visible ?? text
     }
 
     /**
@@ -1523,14 +1695,38 @@ dialog.biru-veil::backdrop{background:transparent}
       useSubscription(account)
       const id = payload?.requestId ?? payload?.paid?.requestId
       const requestId = typeof id === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(id) &&
-        (!args[2] || args[2] === id) &&
+        (!args[2] || args[2] === (payload?.localId ?? id)) &&
         (payload?.paid?.requestId == null || payload.paid.requestId === id) &&
-        (payload?.paid?.recordId == null || payload.paid.recordId === 'polish:' + id) ? id : null
+        (payload?.paid?.recordId == null || payload.paid.recordId === 'polish:' + id || (payload.localId && /^api:\d+$/u.test(payload.paid.recordId))) ? id : null
       const uncertain = payload?.action === 'settlement' || (payload?.paid && !Number.isFinite(payload.paid.chargedChars))
       const knownCharge = !uncertain && Number.isSafeInteger(payload?.paid?.chargedChars) && payload.paid.chargedChars >= 0
       const { current, check, manual, acknowledge } = useSettlement(props, requestId, knownCharge)
       const delivery = payload?.paid?.delivery
       const generation = account.data?.generation
+      const [preview, show] = useState(null)
+      useEffect(() => {
+        show(null)
+        if (!running || !args[2] || !sessionId) return
+        const controller = new AbortController()
+        const { signal } = controller
+        let timer
+        async function refresh() {
+          try {
+            const value = await props.authCall('preview', { generation, sessionId, messageId: args[1], mode, requestId: args[2] }, signal)
+            if (!signal.aborted) show({ ...value, id: args[2] })
+          } catch { if (!signal.aborted) show(null) }
+          if (!signal.aborted) timer = setTimeout(refresh, 200)
+        }
+        void refresh()
+        return () => { clearTimeout(timer); controller.abort() }
+      }, [running, generation, sessionId, mode, args, props.authCall])
+      const live = running && preview?.id === args[2] && preview?.generation === generation ? preview : null
+      const stage = live?.waiting > 0 ? props.tr('card.queue').replace('{n}', live.waiting)
+        : live?.stage === 'dry' && live.dryChars ? props.tr('card.dryCount').replace('{n}', grouped(live.dryChars))
+        : live?.stage === 'dry' || !paidMode(mode) ? props.tr('card.dry')
+        : live?.stage === 'polish' ? props.tr('card.polish') + (Number.isFinite(live.percent) ? ' · ' + live.percent + '%' : '')
+        : props.tr('card.running')
+      const streamed = useStreamText(args[2], running && paidMode(mode), running ? live?.text : payload?.text)
       const deadline = Date.parse(delivery?.expiresAt)
       const [, tick] = useState(0)
       useEffect(() => {
@@ -1611,26 +1807,27 @@ dialog.biru-veil::backdrop{background:transparent}
       }
       const whole = payload?.processingVersion === 'whole-v1'
       const comparison = whole && ['review', 'incomplete'].includes(payload.status)
-      const failureKey = whole && payload.action === 'settlement' && (
-        payload.code === 'polish_unavailable' ? 'card.denied'
-          : settlement?.status === 'settled' || !requestId ? 'card.notDelivered'
+      const failureKey = payload?.code === 'polish_unavailable' ? (payload.free ? 'range.enhanced' : 'card.denied') : whole && payload.action === 'settlement' && (
+        settlement?.status === 'settled' || !requestId ? 'card.notDelivered'
           : payload.code === 'account_changed' ? 'card.changed'
           : payload.code === 'confirmation_expired' ? 'card.edited' : null)
       const retryLabel = props.tr(whole ? 'card.newOrder' : 'card.retry')
-      const canRetry = payload?.action !== 'blocked' && (!uncertain || (whole && settlement?.status === 'settled'))
+      const canRetry = payload?.action !== 'blocked' && (!uncertain || ((whole || payload?.localId) && settlement?.status === 'settled'))
       const state = running ? 'running' : comparison ? payload.status : payload?.status === 'ok' ? 'ok' : payload?.status === 'cancelled' ? 'cancelled' : 'error'
       const head = h('div', { className: 'biru-head', 'data-state': state },
         h('span', { className: 'biru-dot' }),
         h('span', { className: 'biru-badge' }, label),
-        h('span', null, state === 'running' ? props.tr('card.running') + ' · ' + seconds(elapsed)
+        h('span', null, state === 'running' ? stage + ' · ' + seconds(elapsed)
           : state === 'ok' ? props.tr('card.done') + (payload?.ms ? ' · ' + seconds(payload.ms) : '')
           : comparison ? props.tr('card.' + state)
           : state === 'cancelled' ? props.tr('card.cancelled')
           : props.tr('card.failed')),
         state === 'ok' && payload ? h('span', null, '· ' + props.tr('card.chars').replace('{from}', grouped(payload.sourceChars)).replace('{to}', grouped(payload.outChars))) : null)
 
-      const bodyText = failureKey ? props.tr(failureKey) : comparison ? (state === 'review' ? payload.comparison : '') : payload?.status === 'ok' ? payload.text : uncertain ? props.tr('card.notDelivered') : (payload?.message ?? (running ? '' : props.tr('error.generic')))
+      const bodyText = running ? streamed : failureKey ? props.tr(failureKey) : comparison ? (state === 'review' ? payload.comparison : '') : payload?.status === 'ok' ? streamed : uncertain ? props.tr('card.notDelivered') : (payload?.message ?? (running ? '' : props.tr('error.generic')))
       const metrics = []
+      if (live?.text) metrics.push(props.tr('card.live').replace('{n}', grouped(Array.from(live.text).length)))
+      if (state === 'error' && payload?.sourceChars) metrics.push(props.tr('range.source').replace('{n}', grouped(payload.sourceChars)))
       const actions = []
       if (payload?.free || (state === 'ok' && (payload.tier === 'free' || payload.tier === 'plus'))) {
         metrics.push(Number.isFinite(payload.free?.tokens) ? props.tr('card.freeMeter').replace('{tokens}', grouped(payload.free.tokens)) : props.tr('card.freeMeterNoUsage'))
@@ -1671,7 +1868,7 @@ dialog.biru-veil::backdrop{background:transparent}
           requestId && sessionId && args[1] && args[0] === mode && Number.isSafeInteger(delivery.chars) &&
           delivery.chars > 0 && deadline > Date.now() && current?.note !== 'ackClosed'
         if (!current?.note || !['ackUnknown', 'ackClosed'].includes(current.note)) metrics.unshift(props.tr(eligible ? 'card.ackWait' : 'card.ackClosed'))
-        if (eligible && !collapsed) actions.unshift(h('button', { key: 'ack', type: 'button', className: 'biru-btn',
+        if (eligible && !collapsed && streamed === payload.text) actions.unshift(h('button', { key: 'ack', type: 'button', className: 'biru-btn',
           'data-kind': 'primary', disabled: current?.busy, onClick: event => {
             if (!event.isTrusted || deadline <= Date.now() || !event.currentTarget.isConnected) return
             void acknowledge({ generation, sessionId, messageId: args[1], mode, requestId }, delivery.chars)
@@ -1714,17 +1911,19 @@ dialog.biru-veil::backdrop{background:transparent}
       const notes = []
       if (!awaiting && !whole && state === 'ok' && payload && payload.outChars > payload.sourceChars) notes.push(props.tr('card.tooLong'))
       if (whole && (canRetry || comparison) && args[1]) metrics.push(props.tr('card.again'))
-      if (!whole && canRetry && args[1] && mode.startsWith('polish-')) metrics.push(props.tr('card.cost'))
+      if (!running && !whole && canRetry && args[1] && mode.startsWith('polish-')) metrics.push(props.tr('card.cost'))
       if (downloadable && !awaiting) metrics.push(props.tr('card.files'))
       notes.push(...metrics)
 
       return h('div', { className: 'biru-card', 'data-state': state },
         head,
+        running && Number.isFinite(live?.percent) ? h('progress', { max: 100, value: live.percent,
+          'aria-label': stage, style: { display: 'block', width: '100%', height: '4px', marginTop: '8px', accentColor: 'var(--biru-accent, #C8442F)' } }) : null,
         comparison ? h('div', { className: 'biru-note' }, props.tr(bodyText ? 'card.compare' : requestId && settlement?.status !== 'settled' ? 'card.missing' : 'card.notDelivered')) : null,
         bodyText && bodyText.length > 0
           ? h('div', {
             className: 'biru-body',
-            style: collapsed ? { maxHeight: '120px' } : delivery?.status === 'pending' ? { maxHeight: 'none' } : undefined,
+            style: running ? { maxHeight: 'none' } : collapsed ? { maxHeight: '120px' } : delivery?.status === 'pending' ? { maxHeight: 'none' } : undefined,
             onDoubleClick: () => setCollapsed(value => !value),
           }, bodyText)
           : null,
@@ -3139,15 +3338,48 @@ dialog.biru-veil::backdrop{background:transparent}
               h(AccountBody, { ...props, key: identity(), initialPage: panel.page, recordId: panel.recordId }))), hint)
         : null
 
+      const { raw, range, editing } = popState
+      const count = range ? rangeCount(raw.slice(range.start, range.end)) : 0
+      const adjust = () => {
+        pop.editing = true
+        cancelClosePop()
+        notifyPop()
+        requestAnimationFrame(() => {
+          const area = choices.current?.querySelector('textarea')
+          if (area && pop.range === range) {
+            area.focus()
+            area.setSelectionRange(editorOffset(raw, range.start), editorOffset(raw, range.end))
+          }
+        })
+      }
       const popPanel = popState.open
         ? h('div', {
           ref: choices, id: 'biru-choices', className: 'biru-pop', role: 'dialog', 'aria-label': props.tr('strip.runLabel'), 'data-below': popState.below ? 'true' : 'false',
-          style: { width: POP_WIDTH, left: popState.x, top: popState.y },
+          style: { width: POP_WIDTH, maxHeight:'calc(100dvh - 16px)', overflowY: editing ? 'auto' : undefined, left: popState.x, top: popState.y },
           onKeyDown: moveChoice, onFocus: cancelClosePop,
-          onBlur: event => { if (!event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== pop.anchor) closePop() },
+          onBlur: event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== pop.anchor) closePop() },
           onPointerEnter: cancelClosePop,
           onPointerLeave: event => { if (event.pointerType === 'mouse') scheduleClosePop() },
         },
+          h('div', { className: 'biru-scope' },
+            h('span', { role: 'status' }, !raw ? props.tr('range.unavailable') : range.kind === 'manual' ? props.tr('range.manual') :
+              props.tr('range.' + range.kind) + ' · ' + props.tr('range.count').replace('{n}', grouped(count))),
+            raw ? h('button', { type: 'button', onClick: editing ? () => {
+              pop.editing = false; notifyPop()
+              requestAnimationFrame(() => choices.current?.querySelector('button')?.focus())
+            } : adjust, disabled: editing && count < 20 }, props.tr(editing ? 'range.done' : 'range.adjust')) : null),
+          editing ? h('div', { className: 'biru-range-edit' },
+            h('label', null, props.tr('range.help'), h('textarea', { value: raw, readOnly: true, spellCheck: false,
+              onKeyDown: e => { if (e.key !== 'Escape') e.stopPropagation() },
+              onSelect: e => {
+                const {selectionStart:start, selectionEnd:end} = e.currentTarget
+                if (!pop.editing) return
+                pop.range = {start: sourceOffset(raw, start), end: sourceOffset(raw, end), kind: end > start ? 'selected' : 'manual'}
+                notifyPop()
+              } })),
+            h('button', { type:'button', onClick: () => {
+              pop.range = detectRange(raw); pop.editing = false; notifyPop()
+            } }, props.tr('range.reset'))) :
           h('div', { className: 'biru-pop-grid' },
             ['free', 'polish', 'plus'].map(tier => h('div', {
               key: 'h' + tier, className: 'biru-pop-col', 'data-tier': tier,
@@ -3164,9 +3396,12 @@ dialog.biru-veil::backdrop{background:transparent}
                     setPreview(action.mode)
                     return
                   }
+                  if (!raw) return props.notify(props.tr('range.unavailable'))
+                  if (count < 20) return adjust()
+                  const snapshot = {raw,range,sessionId:popState.sessionId,messageId:popState.messageId}
                   closePop()
                   restoreFocus(activeAnchor)
-                  void props.runMode(action.mode, popState.sessionId, popState.messageId)
+                  void submitRange(props, action.mode, snapshot)
                 },
               }, props.tr('pop.' + genre), h('span', { className: 'biru-pop-desc', 'aria-hidden': true },
                 props.tr('pop.desc.' + action.mode), preview === action.mode ? props.tr('pop.confirm') : null))
@@ -3355,7 +3590,10 @@ dialog.biru-veil::backdrop{background:transparent}
           document.head.appendChild(style)
           return () => {
             cancelClosePop()
-            pop.anchor = null
+            pop.raw = null
+      pop.range = null
+      pop.editing = false
+      pop.anchor = null
             pop.open = false
             panel.repeat?.resolve(false)
             panel.repeat = null

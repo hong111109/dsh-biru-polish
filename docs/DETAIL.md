@@ -2,13 +2,19 @@
 
 笔润用来润色改写已有文章和小说，不代写初稿。插件处理所选回复中的文稿。直接在回复下选「润 → 文章脱水」或「小说脱水」，无需注册、绑手机或购买订阅。默认每次 20 至 8,000 字，模型服务商可能计费。
 
+## 选择正文
+
+先选中回复中的一段文字，再移到「润」。浮板显示「已选」和字数。未选文字时，笔润会按标题、分隔线和附注识别正文。「整条回复」表示将处理这条回复的全部文本。点「调整范围」可查看原文并重新拖选，按「用这段」后再选操作。
+
+多篇稿件、重复选文或格式不明确时，请先选出一段连续正文。正文与显示的字数以浮板为准，最终扣字以实际结算为准。会话模型 tokens 包含输入和输出。增强润色先核对额度，再调用会话模型脱水。普通润色和增强润色都使用网页版的润色服务。卡片显示当前阶段和服务返回的进度，收到成稿片段后逐步显示。失败后请先查原单，避免重复消耗。
+
 ## 安装与停用
 
 插件默认连接笔润正式站点。打开账号页即会查询登录方式。安装后请保留解压目录，移走目录可能导致下次启动加载失败。
 
 脱水和增强润色仅使用当前会话指定的服务商和模型完成精简。无法确认二者时停止，稿件不会改投全局默认模型。
 
-插件清单允许 DeepSeek Harness 0.2.3-alpha.2 和 0.3.0-rc.1。在「插件」中选择「添加插件」，填写已解压且含有插件清单的目录，核对来源，再安装并启用。若已装同名包，先退出笔润账号，保留原包，卸载后再安装。需要恢复时用同样步骤装回原包。
+插件清单允许 DeepSeek Harness 0.2.3-alpha.2、0.3.0-rc.1 和 0.3.0-rc.2。在「插件」中选择「添加插件」，填写已解压且含有插件清单的目录，核对来源，再安装并启用。若已装同名包，先退出笔润账号，保留原包，卸载后再安装。需要恢复时用同样步骤装回原包。
 
 在「设置 → 笔润」登录，无需创建聊天会话。润色和增强润色需要登录并有可用额度。看到「注册」时，按提示验证邮箱与手机并设置密码。仅显示邮箱验证码时，新邮箱首次验证即注册，登录后按提示补绑手机。使用旧版服务时，已登录网页版可从账号菜单选「登录其他设备」，在插件中输入 5 分钟内有效的 8 位一次性码。
 
@@ -50,7 +56,7 @@ Biru revises existing drafts. Choose De-water to condense a reply without a Biru
 
 Opening the account panel contacts the production site by default.
 
-The manifest allows DeepSeek Harness 0.2.3-alpha.2 and 0.3.0-rc.1. In Plugins, choose Add plugin, enter the extracted package directory, check the source, then install and enable the plugin. Keep the extracted directory in place. Keep the previous package if you plan to roll back. To switch builds, sign out of Biru, uninstall the current package and install the desired one.
+The manifest allows DeepSeek Harness 0.2.3-alpha.2, 0.3.0-rc.1 and 0.3.0-rc.2. In Plugins, choose Add plugin, enter the extracted package directory, check the source, then install and enable the plugin. Keep the extracted directory in place. Keep the previous package if you plan to roll back. To switch builds, sign out of Biru, uninstall the current package and install the desired one.
 
 Open Settings → Biru to sign in without starting a chat. If registration is available, verify your email and phone and set a password. With email codes only, verifying a new email creates an account. Link your phone if prompted. On older services, choose Sign in on another device on Biru web and enter the eight-digit code in the plugin within five minutes.
 

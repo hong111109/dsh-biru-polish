@@ -11,6 +11,7 @@
  */
 
 import os from 'node:os'
+import { detectRange } from './lib/range.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { ApiError, createBiruClient } from './lib/api.js'
 import { createDeliveries } from './lib/delivery.js'
@@ -356,7 +357,7 @@ function createAccounts({ ctx, api }) {
    * @returns {Promise<{subscription: object, balance: object}>} 账号快照
    */
   async function snapshot(token, operation, signal) {
-    const reads = await Promise.allSettled([api.subscription(token, operation, signal), api.balance(token)])
+    const reads = await Promise.allSettled([api.subscription(token, undefined, signal), api.balance(token)])
     for (const read of reads) {
       if (read.status === 'rejected' && read.reason instanceof ApiError && read.reason.status === 401) throw read.reason
     }
@@ -364,9 +365,7 @@ function createAccounts({ ctx, api }) {
     const balance = reads[1].value
     const balanceUnavailable = !Number.isSafeInteger(balance?.availableChars) || balance.availableChars < 0
     const subscriptionUnavailable = typeof subscription?.status !== 'string'
-    // Only a successful legacy response can establish the absence of the capability.
-    if (operation && (subscriptionUnavailable || !subscription.status.trim() || ('polishVersions' in subscription &&
-        (!Array.isArray(subscription.polishVersions) || subscription.polishVersions.some(v => typeof v !== 'string' || !v.trim()))))) {
+    if (operation && (subscriptionUnavailable || !subscription.status.trim())) {
       if (signal?.aborted) throw new BiruError('cancelled', '已取消。')
       throw new BiruError('probe_failed', '未能确认润色服务版本，原稿未发送。请稍后重试。', 'retry')
     }
@@ -412,7 +411,7 @@ function createAccounts({ ctx, api }) {
  * @param {boolean} enhancing - 增强模式仅允许完整输出进入付费链路
  * @returns {Promise<{text: string, model: string, provider: string, tokens: number|null}>} 成稿
  */
-async function runFree(ctx, agent, kind, text, signal, prompt, enhancing) {
+async function runFree(ctx, agent, kind, text, signal, prompt, enhancing, onChunk) {
   // 正文只交给当前会话选定的服务商和模型，不能用全局默认值补齐缺失字段。
   const { provider, model } = agent.session.requestHeader()?.config ?? {}
   if (typeof provider !== 'string' || typeof model !== 'string' || !provider.trim() || !model.trim()) {
@@ -434,7 +433,7 @@ async function runFree(ctx, agent, kind, text, signal, prompt, enhancing) {
     sessionId: agent.session.id,
     signal,
   })) {
-    if (chunk.type === 'text-delta') raw += chunk.text
+    if (chunk.type === 'text-delta') { raw += chunk.text; onChunk(chunk.text) }
     else if (chunk.type === 'usage') usage = chunk.usage
     else if (chunk.type === 'finish') finish = chunk.reason
   }
@@ -457,30 +456,6 @@ async function runFree(ctx, agent, kind, text, signal, prompt, enhancing) {
     tokens: usage && Number.isFinite(usage.outputTokens) && Number.isFinite(usage.inputTokens)
       ? usage.inputTokens + usage.outputTokens
       : null,
-  }
-}
-
-/**
- * 付费档：把正文送进润色管线。
- * @param {object} deps - 依赖
- * @param {string} deps.token - access token
- * @param {ReturnType<typeof createBiruClient>} deps.api - 服务客户端
- * @param {'article'|'novel'} deps.kind - 体裁
- * @param {string} deps.text - 正文
- * @param {string} deps.requestId - 请求 id（同时用于取消）
- * @param {AbortSignal} deps.signal - 取消信号
- * @returns {Promise<{text: string, chargedChars: number|null, nearUnchanged: boolean}>} 成稿
- */
-async function runPolish({ token, api, kind, operation, text, requestId, signal }) {
-  const result = await api.polish({ token, mode: kind, operation, text, requestId, signal })
-  const polished = result.delivery ? result.text : cleanOutput(result.text)
-  if (!polished.trim()) throw new BiruError('empty_output', '润色没有返回正文，请重试。', 'retry')
-  return {
-    text: polished,
-    delivery: result.delivery,
-    freeRetry: result.freeRetry,
-    chargedChars: typeof result.chargedChars === 'number' ? result.chargedChars : null,
-    nearUnchanged: result.nearUnchanged === true,
   }
 }
 
@@ -538,6 +513,7 @@ export function apply(ctx, config = {}) {
 
   /** requestId → AbortController，取消命令按这个表打断在途请求。 */
   const running = new Map()
+  const previews = new Map()
   // 同一回复、模式仅保留最近一次确认。原文和余额不写入确认命令。
   const proposals = new Map()
   const segments = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
@@ -589,9 +565,24 @@ export function apply(ctx, config = {}) {
     const started = Date.now()
 
     const session = invocation.agent.session
-    const original = sourceOf(session, messageId)
-    if (original === undefined) {
-      return { kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'message_missing', message: '找不到这条回复的正文（可能已被编辑或不在当前窗口）。', action: null }) }
+    // A range suffix makes older hosts fail closed (no such message). No manuscript in command history.
+    const [baseId, range, extra] = (messageId || '').split('~')
+    const raw = sourceOf(session, baseId)
+    const rejectRange = () => ({ kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'range_required',
+      message: '未发送。请从原回复的「润」重新选择正文范围。', action: 'blocked' }) })
+    if (raw === undefined || extra !== undefined) return rejectRange()
+    let original
+    if (range !== undefined) {
+      const match = /^(\d{1,9}):(\d{1,9}):([a-f0-9]{64})$/.exec(range)
+      if (!match || createHash('sha256').update(raw).digest('hex') !== match[3]) return rejectRange()
+      const start = Number(match[1]), end = Number(match[2])
+      if (start >= end || end > raw.length) return rejectRange()
+      original = raw.slice(start, end)
+      if (/[\uD800-\uDFFF]/u.test(original)) return rejectRange()
+    } else {
+      const auto = detectRange(raw)
+      if (auto.kind === 'manual') return rejectRange()
+      original = raw.slice(auto.start, auto.end)
     }
     const source = original.trim()
     const sourceChars = charCount(source)
@@ -599,7 +590,7 @@ export function apply(ctx, config = {}) {
       return { kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'too_short', message: '这条回复太短（不足 ' + MIN_CHARS + ' 字），不用整理。', action: null }) }
     }
     const controller = new AbortController()
-    const scope = spec.tier === 'plus' ? JSON.stringify([session.id, messageId, mode]) : null
+    const scope = spec.tier === 'plus' ? JSON.stringify([session.id, baseId, mode]) : null
     if ((requestId && running.has(requestId)) || (scope && enhancing.has(scope))) {
       return { kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'busy', message: '正在处理，请稍候。' }) }
     }
@@ -609,7 +600,9 @@ export function apply(ctx, config = {}) {
     if (requestId) running.set(requestId, controller)
     if (scope) enhancing.add(scope)
     const generation = accounts.generation()
-    let processingVersion
+    const preview = { generation, sessionId: session.id, messageId, mode, stage: 'preflight', dryChars: 0, text: '' }
+    if (requestId) previews.set(requestId, preview)
+    let sent = false
     let chargedRequestId
     let freeInfo = null
     try {
@@ -628,7 +621,7 @@ export function apply(ctx, config = {}) {
         if (!pending || pending.id !== marker || pending.requestId !== requestId) throw expired()
         proposals.delete(manualKey)
         if (pending.generation !== generation || pending.expires <= Date.now() ||
-            pending.digest !== createHash('sha256').update(original).digest('hex')) throw expired()
+            pending.digest !== createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex')) throw expired()
       }
       if (bound || decision) proposals.delete(manualKey)
       const proposal = proposals.get(scope)
@@ -636,7 +629,7 @@ export function apply(ctx, config = {}) {
           proposal.generation !== generation)) throw expired()
       if (scope) proposals.delete(scope)
       if (decision && (proposal.expires <= Date.now() ||
-          proposal.digest !== createHash('sha256').update(original).digest('hex'))) throw expired()
+          proposal.digest !== createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex'))) throw expired()
       if (spec.tier !== 'polish' && sourceChars > freeCharsLimit) {
         throw new BiruError('text_too_long', `这条回复超过脱水上限 ${freeCharsLimit} 字，请拆开处理。`)
       }
@@ -652,13 +645,13 @@ export function apply(ctx, config = {}) {
           const id = 'm:' + randomUUID()
           for (const [key, value] of proposals) if (value.expires <= Date.now()) proposals.delete(key)
           proposals.set(manualKey, { id, expires: Date.now() + 5 * 60_000, generation, sessionId: session.id,
-            requestId: order, digest: createHash('sha256').update(original).digest('hex') })
+            requestId: order, digest: createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex') })
           throw new BiruError('account_confirmation', '未发送稿件。请刷新页面，核对笔润账号后从「润」重新发起。手工操作请核对账号，五分钟内执行一次以下命令。\n' +
             `/biru-polish ${mode} ${messageId} ${order} ${id}`)
         }
         // 与服务端 phone-gate 对齐，在增强档调用用户模型前处理绑手机提示。
         const [{ balance, subscription }, phone] = await Promise.all([
-          accounts.snapshot(token, spec.tier === 'polish' ? mode : undefined, controller.signal),
+          accounts.snapshot(token, mode, controller.signal),
           api.phoneStatus(token).catch(error => {
             if (error.status === 404) return { required: false } // 旧版没有手机接口
             if (spec.tier === 'polish' && error.status !== 401) return null // 直润仍由服务端裁决
@@ -676,14 +669,6 @@ export function apply(ctx, config = {}) {
         if (!Number.isSafeInteger(balance?.availableChars)) throw new BiruError('balance_unknown', '额度暂不可查，请稍后重试。', 'retry')
         if (balance.availableChars <= 0) throw new BiruError('quota_exhausted', '暂无可用字数，请查看额度。', 'topup')
         serverLimit = subscription?.inputLimit?.[spec.kind]
-        const versions = subscription.polishVersions
-        if (spec.tier === 'polish' && versions !== undefined) {
-          if (versions.length !== 2 || versions[0] !== 'whole-v1' || versions[1] !== 'whole-v1-sha256' ||
-              typeof globalThis.crypto?.subtle?.digest !== 'function') {
-            throw new BiruError('probe_failed', '暂时无法核验成稿，原稿未发送。请稍后重试。', 'retry')
-          }
-          processingVersion = 'whole-v1'
-        }
         const estimate = scope ? estimateChars(source) : 0
         if (scope && balance.availableChars < estimate && (!decision || proposal.balance !== balance.availableChars)) {
           const id = randomUUID()
@@ -691,7 +676,7 @@ export function apply(ctx, config = {}) {
           for (const [key, value] of proposals) if (value.expires <= Date.now()) proposals.delete(key)
           const order = requestId || randomUUID()
           proposals.set(scope, { id, expires, generation, sessionId: session.id, requestId: order, balance: balance.availableChars,
-            digest: createHash('sha256').update(original).digest('hex') })
+            digest: createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex') })
           return { kind: 'success', text: JSON.stringify({ v: 1, mode, status: 'confirm', sourceChars: estimate,
             generation, expires, decision: id, requestId: order, message: '请在笔润卡片确认会话模型费用后继续。' }) }
         }
@@ -703,8 +688,12 @@ export function apply(ctx, config = {}) {
           throw new BiruError('prompt_missing', '提示词未安装（prompts/' + spec.kind + '.md），这一档暂时不可用。')
         }
         checkActive()
-        if (scope && ((decision && proposal.expires <= Date.now()) || sourceOf(session, messageId) !== original)) throw expired()
-        const free = await runFree(ctx, invocation.agent, spec.kind, working, controller.signal, prompt, spec.tier === 'plus')
+        if (scope && ((decision && proposal.expires <= Date.now()) || sourceOf(session, baseId) !== raw)) throw expired()
+        preview.stage = 'dry'
+        const free = await runFree(ctx, invocation.agent, spec.kind, working, controller.signal, prompt, spec.tier === 'plus', chunk => {
+          checkActive()
+          preview.dryChars += Array.from(chunk).length
+        })
         working = free.text
         freeInfo = { provider: free.provider, model: free.model, tokens: free.tokens }
         await noteFree(spec.kind)
@@ -718,26 +707,16 @@ export function apply(ctx, config = {}) {
         }
         const token = await accounts.accessToken()
         checkActive()
-        if (sourceOf(session, messageId) !== original) throw expired()
-        if (processingVersion && requestId && !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(requestId)) {
-          throw new BiruError('invalid_request', '请求号无效，请从原回复重新发起。')
-        }
-        chargedRequestId = requestId && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(requestId) ? requestId : randomUUID()
-        const order = { token, operation: mode, requestId: chargedRequestId, signal: controller.signal }
-        const paid = processingVersion
-          ? await api.polish({ ...order, mode: spec.kind, text: original, processingVersion })
-          : await runPolish({ ...order, api, kind: spec.kind, text: working })
-        if (generation !== accounts.generation()) throw new BiruError('account_changed', '账号已切换。')
-        if (sourceOf(session, messageId) !== original) throw expired()
-        paidInfo = { requestId: chargedRequestId, recordId: 'polish:' + chargedRequestId,
-          chargedChars: paid.chargedChars, freeRetry: paid.freeRetry, nearUnchanged: paid.nearUnchanged,
-          chargeReason: paid.chargeReason }
-        if (processingVersion && (paid.state !== 'complete' || controller.signal.aborted)) {
-          return { kind: 'error', text: JSON.stringify({ v: 1, mode, processingVersion,
-            status: controller.signal.aborted ? 'incomplete' : paid.state, comparison: controller.signal.aborted ? '' : paid.comparison,
-            paid: paidInfo, sourceChars, ms: Date.now() - started }) }
-        }
+        if (sourceOf(session, baseId) !== raw) throw expired()
+        preview.stage = 'polish'
+        sent = true
+        const paid = await api.polish({ token, mode: spec.kind, text: spec.tier === 'plus' ? working : original,
+          signal: controller.signal, onId: id => { chargedRequestId = id },
+          onProgress: update => { checkActive(); Object.assign(preview, update) } })
         checkActive()
+        if (sourceOf(session, baseId) !== raw) throw expired()
+        paidInfo = { requestId: chargedRequestId, recordId: paid.recordId,
+          chargedChars: paid.chargedChars, chargeReason: paid.chargeReason }
         if (paid.delivery) {
           paidInfo.delivery = deliveries.remember({ generation, sessionId: session.id, messageId, mode,
             requestId: chargedRequestId }, paid.delivery)
@@ -751,7 +730,7 @@ export function apply(ctx, config = {}) {
         kind: spec.kind,
         tier: spec.tier,
         status: 'ok',
-        processingVersion,
+        localId: sent ? requestId : undefined,
         text: working,
         sourceChars,
         outChars: charCount(working),
@@ -764,15 +743,15 @@ export function apply(ctx, config = {}) {
     } catch (failure) {
       const payload = failureOf(failure, mode)
       if (freeInfo) payload.free = freeInfo
-      if (processingVersion) payload.processingVersion = processingVersion
+      if (sent) payload.localId = requestId
       if (failure instanceof ApiError && ((failure.code === 'busy' && [409, 429].includes(failure.status)) ||
           (failure.code === 'invalid_request' && failure.status === 426))) {
         payload.action = 'blocked'
         payload.message = failure.status === 426 ? '请先升级笔润插件。'
           : failure.status === 409 ? '有一笔润色尚未结算，请先查看原成稿卡或查询原单。'
           : '连续多次未确认收稿，润色暂时受限。请先查看原单结算。'
-      } else if (chargedRequestId && (!(failure instanceof ApiError) || failure.status < 400 || failure.status === 408 || failure.status >= 500 || failure.code === 'incomplete' || failure.code === 'bad_payload' ||
-          failure.code === 'duplicate_request' || (processingVersion && failure.status === 409))) {
+      } else if (sent && (!(failure instanceof ApiError) || failure.status < 400 || failure.status === 408 || failure.status >= 500 || failure.code === 'incomplete' || failure.code === 'bad_payload' ||
+          failure.code === 'duplicate_request' || failure.status === 409)) {
         payload.action = 'settlement'
         payload.requestId = chargedRequestId
         payload.message = '结算尚未确认，请先查询，避免重复扣字。'
@@ -782,7 +761,7 @@ export function apply(ctx, config = {}) {
       return { kind: 'error', text: JSON.stringify(payload) }
     } finally {
       invocation.signal.removeEventListener('abort', onAbort)
-      if (requestId) running.delete(requestId)
+      if (requestId) { running.delete(requestId); previews.delete(requestId) }
       if (scope) enhancing.delete(scope)
     }
   }
@@ -1086,7 +1065,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  ctx.effect(() => registerAuthRpc(ctx, { api, accounts, deliveries, ensureDevice, accountStatus, handleAccount,
+  ctx.effect(() => registerAuthRpc(ctx, { api, accounts, deliveries, previews, ensureDevice, accountStatus, handleAccount,
     async orders(token) {
       const list = await api.listOrders(token)
       if (!Array.isArray(list?.orders)) throw new ApiError(502, 'bad_payload', '暂时无法读取订单。')
