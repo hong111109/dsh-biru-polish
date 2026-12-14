@@ -1,0 +1,60 @@
+{
+  "name": "dsh-biru-polish",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "dsh": "0.2.3-alpha.2 || 0.3.0-rc.1"
+  },
+  "type": "module",
+  "icon": "docs/icon.png",
+  "description": "笔润：润色改写已有文章和小说，免费脱水无需登录",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./icon": "./docs/icon.png"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/api.js",
+    "lib/delivery.js",
+    "lib/whole-stream.js",
+    "lib/whole-check.js",
+    "lib/auth-rpc.js",
+    "lib/devices.js",
+    "lib/compose.js",
+    "lib/prompts.js",
+    "prompts/article.md",
+    "prompts/novel.md",
+    "cordis.patch.yml",
+    "locale/en.json",
+    "locale/zh.json",
+    "docs/DETAIL.md",
+    "docs/preview.md",
+    "docs/preview.zh.md",
+    "docs/preview.svg",
+    "docs/icon.png"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hong111109/dsh-biru-polish.git"
+  },
+  "homepage": "https://github.com/hong111109/dsh-biru-polish",
+  "license": "UNLICENSED"
+}

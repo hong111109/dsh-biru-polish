@@ -1,0 +1,6 @@
+- insert:
+    - id: biru-polish
+      name: 'dsh-biru-polish'
+      config:
+        baseUrl: https://www.biruistudio.cn
+        freeCharsLimit: 8000
