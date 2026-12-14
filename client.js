@@ -39,10 +39,11 @@ window.__ModuleLoader__.load({
     // 四种付费模式共用同一条回复的锁。仅记会话和消息，不保留正文、账号或账单。
     const inFlight = new Set()
     const submitted = new Set()
+    const fileSources = new Set()
     const sourceKey = (sessionId, messageId) => JSON.stringify([sessionId, messageId?.split('~')[0]])
     const paidMode = mode => /^(polish|plus)-(article|novel)$/.test(mode)
     function mayHaveRun(result) {
-      if (result?.status === 'confirm') return false
+      if (result?.status === 'confirm' || result?.status === 'files') return false
       if (result?.paid || result?.free || result?.action === 'settlement') return true
       return !['login_required', 'probe_failed', 'phone_required', 'phone_unknown', 'balance_unknown',
         'quota_exhausted', 'text_too_long', 'confirmation_expired', 'account_confirmation', 'prompt_missing', 'empty', 'no_route'].includes(result?.code)
@@ -111,96 +112,15 @@ window.__ModuleLoader__.load({
       if (!pop.open) return
       pop.raw = null
       pop.range = null
-      pop.editing = false
       pop.anchor = null
       pop.open = false
       notifyPop()
     }
 
-    // Inline copy of lib/range.js for the standalone DSH Client factory.
-    function detectRange(text) {
-      const manual = { start: 0, end: 0, kind: 'manual' };
-      if (typeof text !== 'string' || !text.trim()) return manual;
-      const lines = [];
-      for (const match of text.matchAll(/[^\r\n]+/g)) {
-        const raw = match[0].trim();
-        if (!raw) continue;
-        const label = raw.replace(/^[#>*_【\s]+/, '').replace(/[*_】]/g, '').trim();
-        const rule = /^(?:-{3,}|\*{3,}|_{3,}|—{3,})$/.test(raw);
-        const list = /^(?:[-*+•]\s+|\d+[.、)）]\s*|[一二三四五六七八九十]+、)/.test(raw);
-        if (/^(?:`{3}|~{3}|(?:const|let|var|function|import|export|def|class)\s+\w|\|?\s*:?-{3,}:?\s*\|)/.test(raw)) return manual;
-        if (/^(?:第?[一二三四五六七八九十\d]+[稿版篇]|(?:版本|稿件|方案|文稿|正文|改写稿)\s*[一二三四五六七八九十\dAB甲乙]+(?=[\s：:、.（(\-]|$)(?!\s*字)|[AB甲乙][稿版]|原文[：:]?$|.{0,16}[两二三多2-9](?:个版本|篇稿件|版稿子|份稿件))/.test(label)) return manual;
-        lines.push({ raw, label, rule, list, start: match.index, end: match.index + match[0].length });
-      }
-      const titleOptions = /^(?:标题(?:建议|推荐|备选|候选|方案|选项)|(?:建议|备选|候选|推荐)标题)/;
-      const intro = /^(?:好的[，。！ ]*)?(?:以下|下面|这是|这里是).{0,32}(?:正文|文章|稿件|成稿|改写稿|小说|文案|标题|版本).{0,12}[：:]$/;
-      const body = /^(?:文章|小说|文稿|改写后|润色后)?正文\s*[：:]?$/;
-      const outro = /^(?:(?:修改|改写|润色|写作|创作|补充|编辑|附加|发布|使用)?说明(?:和链接|与链接)?|(?:参考|相关|附上|原文|下载|资料)?链接|参考资料|参考来源|参考文献|修改要点|修改建议|备注|附注|字数|来源)(?:\s|[：:]|$)|^(?:如果你(?:还)?(?:需要|希望|想)|如有需要|如需进一步|我还可以|这一版我|这版我)/;
-      const link = /^(?:[-*+]\s*)?(?:https?:\/\/|\[.+?\]\([^)]+\))/;
-      const fileNote = /^(?:成稿文件|文件|其他|附件|文档|保存路径)\s*[：:]/;
-      let first = 0, last = lines.length;
-      const divider = lines.findIndex(l => l.rule);
-      const front = divider > 0 ? lines.slice(0, divider) : [];
-      const delivery = front.some(l => /^标题\s*[：:]/.test(l.label)) &&
-        front.some(l => /^(?:选题.*(?:完成|成稿)|正文.{0,20}字|字数\s*[：:])/.test(l.label));
-      const markers = lines.flatMap((line, i) => body.test(line.label) ? [i] : []);
-      if (markers.length > 1) return manual;
-      if (delivery && (!markers.length || markers[0] <= divider)) {
-        first = divider + 1;
-      } else if (markers.length) {
-        first = markers[0] + 1;
-        if (markers[0] && !titleOptions.test(lines[0].label) && lines.slice(0, markers[0]).some(l => /[。！？]/.test(l.raw) && !l.list && !intro.test(l.label))) return manual;
-      } else if (titleOptions.test(lines[0].label) || (intro.test(lines[0].label) && /标题/.test(lines[0].label))) {
-        if (divider < 0 || lines.slice(1, divider).some(l => !l.list && /[。！？].+[。！？]/.test(l.raw))) return manual;
-        first = divider + 1;
-      } else if (intro.test(lines[0].label)) {
-        first = 1;
-      }
-      while (first < last && lines[first].rule && first > 0) first++;
-      for (let i = first; i < last; i++) {
-        const { label, raw, rule } = lines[i];
-        if (rule) continue;
-        if (intro.test(label) || titleOptions.test(label)) return manual;
-        if (outro.test(label) || link.test(raw) || (lines[i - 1]?.rule && (fileNote.test(label) || /\[[^\]]+\]\([^)]+\)/.test(raw)))) {
-          if (i === first || (link.test(raw) && lines.slice(i).some(l => !link.test(l.raw) && !l.rule))) return manual;
-          last = i;
-          while (last > first && lines[last - 1].rule) last--;
-          break;
-        }
-      }
-      const selected = lines.slice(first, last);
-      let prose = 0, listed = 0, titles = 0, sectionLength = 0;
-      for (const { raw, rule, list } of selected) {
-        if (rule) {
-          if (!sectionLength) return manual;
-          sectionLength = 0;
-        } else if (list) listed += raw.length;
-        else if (/^#\s/.test(raw) && !/^#\s+第.+[章节卷回]/.test(raw)) titles++;
-        else if (/[。！？….!?]/.test(raw)) {
-          prose += raw.length;
-          sectionLength += raw.length;
-        }
-      }
-      if (titles > 1 || !sectionLength || prose < 12 || listed >= prose) return manual;
-      if (!first && last === lines.length) return { start: 0, end: text.length, kind: 'full' };
-      return { start: lines[first].start, end: lines[last - 1].end, kind: 'body' };
-    }
-    const rangeCount = text => Array.from(text.trim().normalize('NFC')).length
-    // Textarea offsets use LF even when the original message uses CRLF.
-    function editorOffset(raw, index) {
-      return raw.slice(0, index).replace(/\r\n/g, '\n').length
-    }
-    function sourceOffset(raw, index) {
-      for (const match of raw.matchAll(/\r\n/g)) {
-        if (match.index >= index) break
-        index++
-      }
-      return index
-    }
     function wanted(raw, anchor, nodes, messageId) {
       const sel = anchor.ownerDocument.getSelection()
       const selection = sel?.toString().trim()
-      if (!selection) return detectRange(raw)
+      if (!selection) return { kind: 'auto' }
       const node = sel.anchorNode
       const block = (node?.nodeType === 1 ? node : node?.parentElement)?.closest('[data-chat-node-key]')
       if (!block?.contains(sel.focusNode) || nodes?.get(block.dataset.chatNodeKey)?.data?.finalNode?.messageId !== messageId) {
@@ -215,7 +135,7 @@ window.__ModuleLoader__.load({
       try {
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))
         const digest = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,'0')).join('')
-        await props.runMode(mode, sessionId, `${messageId}~${range.start}:${range.end}:${digest}`)
+        await props.runMode(mode, sessionId, `${messageId}~${range.kind === 'auto' ? 'auto' : `sel:${range.start}:${range.end}`}:${digest}`)
       } catch { props.notify(props.tr('range.unavailable')) }
     }
     function openPop(sessionId, messageId, anchor, raw, nodes) {
@@ -224,7 +144,6 @@ window.__ModuleLoader__.load({
         if (raw === undefined) return
         pop.raw = raw
         pop.range = wanted(raw, anchor, nodes, messageId)
-        pop.editing = false
       }
       const rect = anchor.getBoundingClientRect()
       pop.anchor = anchor
@@ -246,7 +165,7 @@ window.__ModuleLoader__.load({
     function scheduleClosePop() {
       cancelClosePop()
       pop.timer = setTimeout(() => {
-        if (!pop.editing && !document.activeElement?.closest('.biru-pop') && document.activeElement !== pop.anchor) closePop()
+        if (!document.activeElement?.closest('.biru-pop') && document.activeElement !== pop.anchor) closePop()
       }, 180)
     }
 
@@ -431,19 +350,20 @@ window.__ModuleLoader__.load({
         paths.map((d, index) => h('path', { key: index, d })))
     }
 
+    function seal(size) {
+      return h('svg', { width: size, height: size, style: { width: size, height: size, stroke: 'none', flex: 'none' }, viewBox: '0 0 2048 2048', 'aria-hidden': true },
+          h('rect', { width: 2048, height: 2048, rx: 440, fill: '#C8442F' }),
+          h('path', { fill: '#fff', transform: 'translate(208 260) scale(0.80206186 -0.80241090) translate(-51 -1720)', d: 'M1503 541 1538 510Q1573 479 1620 440Q1651 414 1675 387V1487H1298L1280 1546H1655L1761 1669L1991 1491Q1980 1479 1959.5 1466.5Q1939 1454 1907 1448V92Q1907 14 1888.5 -41.0Q1870 -96 1810.5 -129.0Q1751 -162 1624 -174Q1622 -121 1615.0 -80.0Q1608 -39 1587 -16Q1571 8 1539.0 27.5Q1507 47 1446 57V86L1470 84Q1493 82 1526.0 81.0Q1559 80 1590.5 77.0Q1622 74 1636 74Q1659 74 1667.0 85.0Q1675 96 1675 115V332Q1663 328 1647 328H907L891 387H1155V752H971L954 809H1155V1141H930L913 1200H1380L1483 1337L1513 1311Q1544 1284 1587.0 1246.0Q1630 1208 1663 1174Q1655 1141 1610 1141H1372V809H1380L1466 928L1493 903Q1520 881 1557.5 847.0Q1595 813 1624 784Q1616 752 1573 752H1372V387H1391ZM965 1430Q963 1407 946.5 1392.5Q930 1378 889 1372V-127Q889 -135 861.5 -150.5Q834 -166 792.0 -177.0Q750 -188 707 -188H659V1458ZM178 418Q201 418 213.0 423.0Q225 428 242 459Q254 481 264.0 502.5Q274 524 293.5 566.0Q313 608 348.0 692.0Q383 776 443.5 919.5Q504 1063 600 1290L633 1284Q614 1214 592.5 1128.0Q571 1042 548.5 951.0Q526 860 505.5 776.0Q485 692 471.0 628.5Q457 565 451 532Q440 487 433.0 436.0Q426 385 426 348Q428 307 442.5 272.5Q457 238 475.5 201.0Q494 164 506.0 118.0Q518 72 514 6Q512 -70 462.0 -117.0Q412 -164 326 -164Q289 -164 254.0 -141.5Q219 -119 205 -63Q225 35 228.0 124.0Q231 213 222.0 273.5Q213 334 190 348Q170 362 145.5 370.5Q121 379 90 381V418ZM829 1720Q979 1710 1067.0 1671.0Q1155 1632 1193.0 1580.0Q1231 1528 1228.0 1477.5Q1225 1427 1192.0 1390.5Q1159 1354 1108.0 1347.5Q1057 1341 995 1380Q985 1440 954.5 1499.5Q924 1559 887.0 1614.0Q850 1669 813 1710ZM223 1704Q371 1694 457.0 1655.0Q543 1616 579.5 1566.0Q616 1516 614.0 1466.5Q612 1417 581.5 1382.5Q551 1348 501.0 1339.5Q451 1331 393 1370Q381 1427 350.0 1486.5Q319 1546 281.5 1599.5Q244 1653 207 1694ZM68 1249Q209 1239 292.0 1200.0Q375 1161 408.5 1112.0Q442 1063 438.0 1014.0Q434 965 401.5 933.0Q369 901 319.5 897.0Q270 893 213 930Q205 985 180.5 1041.5Q156 1098 122.0 1149.0Q88 1200 51 1237Z' }))
+    }
     function AccountTitle({ tag, title }) {
-      return h(tag, { className: 'biru-title biru-wordmark' },
-        h('svg', { width: 36, height: 36, viewBox: '0 0 44 44', 'aria-hidden': true },
-          h('rect', { x: 2, y: 2, width: 40, height: 40, rx: 10, fill: '#C8442F' }),
-          h('path', { transform: 'translate(4 4)', d: 'M6 6l3 2.4M5 13l3.2 2.2M5.7 29l3.5-8.4M14.2 5l2.2 3.2M13 12v18M21 6.5h9.5v21q0 2.5-2.5 2.5h-1.5M17.5 13h8.3M18 19h7.3M21.7 13v12M17 25h9.4',
-            stroke: '#fff', fill: 'none', strokeWidth: 2.65, strokeLinecap: 'round', strokeLinejoin: 'round' })), title)
+      return h(tag, { className: 'biru-title biru-wordmark' }, seal(36), title)
     }
 
     // ---- 样式
 
     const CSS = `
 .biru-strip{display:inline-flex;align-items:center;margin:0;min-width:0;white-space:nowrap}
-.biru-run{height:26px;padding:0 9px;border:0;border-radius:7px;background:transparent;
+.biru-run{height:26px;padding:0 5px;border:0;border-radius:7px;background:transparent;
   color:#C8442F;color:light-dark(#C8442F,#F08A75);font:inherit;font-size:13px;font-weight:600;line-height:1;
   display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;
   transition:background .12s ease,color .12s ease}
@@ -461,12 +381,6 @@ window.__ModuleLoader__.load({
 .biru-pop,.biru-veil{pointer-events:auto}
 .biru-pop button:focus-visible{outline:2px solid var(--seal);outline-offset:1px}
 .biru-panel :is(button,summary,a,input):focus-visible,.biru-unified-auth :is(button,summary,a,input):focus-visible{outline:2px solid var(--dsw-alias-label-primary);outline-offset:2px}
-.biru-scope{display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:13px;color:var(--ink);border-bottom:1px solid color-mix(in srgb,var(--ink) 12%,transparent);padding:0 4px 5px;margin-bottom:6px}
-.biru-scope button,.biru-range-edit button{border:0;background:transparent;color:var(--seal);font:inherit;font-weight:600;cursor:pointer;padding:6px 2px;white-space:nowrap}
-.biru-scope button:disabled{opacity:.45;cursor:default}
-.biru-range-edit{font-size:13px;color:var(--muted)}
-.biru-range-edit textarea{display:block;box-sizing:border-box;width:100%;height:min(38vh,288px);resize:none;background:var(--paper);color:var(--ink);font:inherit;line-height:1.65;border:1px solid var(--muted);border-radius:7px;padding:8px;margin-top:6px;user-select:text;outline-color:var(--seal)}
-.biru-range-edit textarea::selection{background:color-mix(in srgb,var(--seal) 28%,var(--paper));color:var(--ink)}
 .biru-pop-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
 .biru-pop-col{font-family:inherit;font-size:12px;font-weight:600;line-height:20px;text-align:center;color:var(--muted)}
 .biru-pop-cell,.biru-pop-account{position:static;display:grid;place-items:center;box-sizing:border-box;
@@ -781,12 +695,10 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.denied': '服务未能交付完整结果，原回复已保留。',
       'card.changed': '账号已切换，结果未显示。请用原账号查询结算。',
       'card.edited': '原回复已变化，结果未显示。请查询原单结算。',
-      'card.cost': '再次发起润色可能扣字。',
       'card.incomplete': '未收到完整结果',
       'card.compare': '原回复已保留。以下文字仅供对照，不能作为整稿使用。',
       'card.missing': '原回复已保留。请按原单号查询结算，查账无法补回成稿。',
-      'card.again': '重新润色会另开一单，可能再次扣字。',
-      'card.newOrder': '另开一单润色',
+      'card.newOrder': '再次润色',
       'card.history': '查看用量',
       'card.pending': '实扣待确认',
       'card.ack': '确认收到并扣 {n} 字',
@@ -904,29 +816,22 @@ dialog.biru-veil::backdrop{background:transparent}
       'auth.logoutUnconfirmed': '已退出本机，服务端会话撤销尚未确认。',
       'auth.policyError': '暂时无法确认登录方式，请重试。',
       'strip.settings': '笔润 · 账号与用量',
-      'strip.run': '润',
       'strip.runLabel': '润 · 选择处理方式',
       'pop.desc.free-article': '删冗句 · 免登录',
       'pop.desc.free-novel': '精简叙述 · 免登录',
-      'pop.desc.polish-article': '理顺语句 · 用额度',
-      'pop.desc.polish-novel': '润色叙述 · 用额度',
+      'pop.desc.polish-article': '识别正文再润色 · 模型可能计费',
+      'pop.desc.polish-novel': '识别正文再润色 · 模型可能计费',
       'pop.desc.plus-article': '删冗句再润色 · 用额度',
       'pop.desc.plus-novel': '精简叙述再润色 · 用额度',
+      'pop.selected': '仅润色选区 · 用额度',
       'pop.freeT': '脱水',
       'pop.polishT': '润色',
       'pop.plusT': '增强润色',
       'pop.article': '文章',
       'pop.novel': '小说',
       'pop.account': '账号与设置',
-      'range.body': '正文',
-      'range.full': '整条回复',
-      'range.selected': '已选',
-      'range.manual': '请选择正文',
-      'range.adjust': '调整范围',
-      'range.done': '用这段',
-      'range.reset': '恢复自动识别',
-      'range.help': '拖选要处理的正文，至少 20 字。',
-      'range.count': '{n} 字',
+      'range.invalid': '选区无法对应原文，请重选或取消选区后自动识别。',
+      'card.identify': '正在识别正文',
       'range.unavailable': '正文不可用，请刷新后重选。',
       'range.enhanced': '会话模型脱水完成，笔润服务未能交付成稿。原回复已保留。',
       'range.source': '原稿范围 · {n} 字',
@@ -1038,17 +943,17 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.cancelled': '已取消',
       'card.cancel': '取消',
       'repeat.title': '再次提交{mode}？',
-      'repeat.reason': '将用当前账号另开一单，可能再次扣字。若上次结算不明，请先查询原单。',
-      'repeat.model': '增强润色还会调用会话模型，可能产生额外费用。',
-      'repeat.accept': '确认另开一单',
+      'repeat.reason': '本次润色可能再次扣字。',
+      'repeat.model': '自动识别和脱水会调用会话模型，可能额外计费。',
+      'repeat.accept': '确认润色',
       'repeat.switched': '登录状态已变更。请核对账号，再从原回复发起。',
       'repeat.changed': '未能确认是同一账号，请检查登录状态后重试。',
       'card.risk': '原文约 {source} 字，笔润可用 {balance} 字，余额可能不足。继续会先把正文发给当前会话模型，即使润色失败，模型服务商也可能收费。笔润实际扣字以服务端结算为准。',
       'card.continue': '继续增强',
       'card.expired': '确认已失效，请从原回复重新发起。',
-      'card.download': '下载 TXT',
+      'card.download': '下载',
       'card.files': '下载的文件请自行保管，退出账号不会删除。',
-      'card.requested': '请查看下载记录。若未下载，请复制成稿。',
+      'card.requested': '已请求下载。退出账号不会删除本地文件。',
       'card.unavailable': '当前环境不支持下载，请复制成稿。',
       'card.failedDownload': '无法发起下载，请复制成稿。',
       'card.invalidText': '部分字符无法原样写入 TXT，请复制成稿并核对。',
@@ -1057,12 +962,13 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.toDraft': '替换输入框',
       'card.retry': '再来一次',
       'card.close': '收起',
-      'card.freeMeter': '会话模型输入与输出合计 · {tokens} tokens',
+      'card.more': '更多',
+      'card.expand': '展开',
+      'card.freeMeter': '会话模型 {tokens} tokens',
       'card.freeMeterNoUsage': '会话模型 · tokens 暂不可查',
       'card.paidMeter': '笔润实扣 {charged} 字',
       'card.nearUnchanged': '几乎原样',
       'card.chars': '原文 {from} 字 → 成稿 {to} 字',
-      'card.tooLong': '成稿比原文长，提示词要求不超原文，建议再来一次。',
       'card.login': '去登录',
       'card.subscribe': '去开通',
       'card.topup': '去充值',
@@ -1112,12 +1018,10 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.denied': 'Delivery failed. The original reply is still available.',
       'card.changed': 'Account changed. The result is hidden. Check settlement with the original account.',
       'card.edited': 'The original reply changed. The result is hidden. Check the original request for charges.',
-      'card.cost': 'Starting another request may use credits.',
       'card.incomplete': 'Incomplete result',
       'card.compare': 'Original reply preserved. Use the following text for comparison only.',
       'card.missing': 'Original reply preserved. Check the original order for charges. This cannot recover the draft.',
-      'card.again': 'Polishing again starts a new request and may use more credits.',
-      'card.newOrder': 'Start a new request',
+      'card.newOrder': 'Polish again',
       'card.history': 'View usage',
       'card.pending': 'Charge pending confirmation',
       'card.ack': 'Confirm receipt and charge {n} chars',
@@ -1235,12 +1139,12 @@ dialog.biru-veil::backdrop{background:transparent}
       'auth.logoutUnconfirmed': 'Signed out here. Server revocation could not be confirmed.',
       'auth.policyError': 'Unable to check available sign-in methods. Try again.',
       'strip.settings': 'Biru account and usage',
-      'strip.run': 'Biru',
       'strip.runLabel': 'Biru · choose processing',
+      'pop.selected': 'Polish selection · Uses credits',
       'pop.desc.free-article': 'Trim prose · No login',
       'pop.desc.free-novel': 'Trim narration · No login',
-      'pop.desc.polish-article': 'Smooth prose · Uses quota',
-      'pop.desc.polish-novel': 'Refine style · Uses quota',
+      'pop.desc.polish-article': 'Find draft + polish · Model fees may apply',
+      'pop.desc.polish-novel': 'Find draft + polish · Model fees may apply',
       'pop.desc.plus-article': 'Trim + polish prose · Uses quota',
       'pop.desc.plus-novel': 'Trim + polish story · Uses quota',
       'pop.freeT': 'De-water',
@@ -1249,15 +1153,8 @@ dialog.biru-veil::backdrop{background:transparent}
       'pop.article': 'Post',
       'pop.novel': 'Novel',
       'pop.account': 'Account and settings',
-      'range.body': 'Body',
-      'range.full': 'Full reply',
-      'range.selected': 'Selection',
-      'range.manual': 'Select manuscript',
-      'range.adjust': 'Adjust',
-      'range.done': 'Use selection',
-      'range.reset': 'Reset',
-      'range.help': 'Select at least 20 characters.',
-      'range.count': '{n} chars',
+      'range.invalid': 'Select unique text in this reply or clear the selection to detect the draft.',
+      'card.identify': 'Finding the draft',
       'range.unavailable': 'Reload to select text.',
       'range.enhanced': 'First pass complete. Biru could not deliver the final text. Your reply is intact.',
       'range.source': 'Source · {n} chars',
@@ -1379,17 +1276,17 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.cancelled': 'Cancelled',
       'card.cancel': 'Cancel',
       'repeat.title': 'Submit {mode} again?',
-      'repeat.reason': 'This opens a new order on the current account and may use credits again. Check the previous order first if its charge is unclear.',
-      'repeat.model': 'Enhanced polishing also calls the chat model and may incur additional fees.',
-      'repeat.accept': 'Place new order',
+      'repeat.reason': 'Polishing again may use more credits.',
+      'repeat.model': 'Automatic detection or condensing calls the chat model and may incur additional fees.',
+      'repeat.accept': 'Confirm',
       'repeat.switched': 'Sign-in changed. Check the account, then start again from the original reply.',
       'repeat.changed': 'Could not verify the same account. Check your sign-in and try again.',
       'card.risk': 'About {source} characters in the original, {balance} available in Biru. Your balance may be too low. Continuing sends the text to your session model first. Its provider may charge even if polishing fails. The Biru server determines the final deduction.',
       'card.continue': 'Continue enhancement',
       'card.expired': 'Confirmation expired. Start again from the original reply.',
-      'card.download': 'Download TXT',
+      'card.download': 'Download',
       'card.files': 'Keep downloaded files safe. Signing out won’t delete them.',
-      'card.requested': 'Check your downloads. If the file is missing, copy the draft.',
+      'card.requested': 'Download requested. Signing out won’t delete local files.',
       'card.unavailable': 'Downloads are unavailable here. Copy the draft instead.',
       'card.failedDownload': 'Couldn’t start the download. Copy the draft instead.',
       'card.invalidText': 'Some characters cannot be preserved in TXT. Copy and check the draft.',
@@ -1398,12 +1295,13 @@ dialog.biru-veil::backdrop{background:transparent}
       'card.toDraft': 'Use as draft',
       'card.retry': 'Run again',
       'card.close': 'Collapse',
+      'card.more': 'More',
+      'card.expand': 'Expand',
       'card.freeMeter': 'Session model · {tokens} tokens',
       'card.freeMeterNoUsage': 'Session model · tokens unavailable',
       'card.paidMeter': 'Charged {charged} chars',
       'card.nearUnchanged': 'Nearly unchanged',
       'card.chars': '{from} chars → {to} chars',
-      'card.tooLong': 'Longer than the source; the prompt asks for no growth. Try again.',
       'card.login': 'Sign in',
       'card.subscribe': 'Subscribe',
       'card.topup': 'Add quota',
@@ -1486,7 +1384,6 @@ dialog.biru-veil::backdrop{background:transparent}
           'aria-haspopup': 'dialog', 'aria-controls': expanded ? 'biru-choices' : undefined,
           'aria-expanded': expanded ? 'true' : 'false',
           'aria-label': props.tr('strip.runLabel'),
-          style: { color: 'light-dark(#C8442F, #F08A75)' },
           onPointerEnter: event => { if (event.pointerType === 'mouse') expand(event) },
           onPointerLeave: event => { if (event.pointerType === 'mouse') scheduleClosePop() },
           onFocus: expand,
@@ -1498,7 +1395,7 @@ dialog.biru-veil::backdrop{background:transparent}
               enter(event)
             }
           },
-        }, h('span', null, props.tr('strip.run'))))
+        }, seal(18)))
     }
 
     // ---- 成稿块
@@ -1525,6 +1422,38 @@ dialog.biru-veil::backdrop{background:transparent}
     }
 
     // 会话记录可能在切号、宿主重启后重放。余额只从私有账号接口取。
+    function FileChoice({ payload, label, sessionId, messageId, authCall, runMode, tr }) {
+      const { names, ticket, mode, expires } = payload
+      const chooseOne = names.length > 1 || payload.uncertain
+      const [selected, select] = useState(chooseOne ? -1 : 0)
+      const [closed, close] = useState(Date.now() >= expires)
+      const [failed, fail] = useState(false)
+      const locked = useRef(false)
+      useEffect(() => {
+        const timer = setTimeout(() => close(true), Math.max(0, expires - Date.now()))
+        return () => clearTimeout(timer)
+      }, [expires])
+      if (closed) return locked.current && !failed ? null : h('div', { className: 'biru-line' }, label, tr('card.expired'))
+      const choose = async (event, index) => {
+        if (!event.isTrusted || locked.current || Date.now() >= expires) return
+        locked.current = true
+        close(true)
+        const baseId = messageId.split('~')[0]
+        try {
+          const result = await authCall('draft-file', { ticket, sessionId, baseId, mode, index })
+          if (result.handle) await runMode(mode, sessionId, baseId + '~file:' + result.handle)
+        } catch { fail(true) }
+      }
+      const free = mode.startsWith('free-')
+      return h('div', { className: 'biru-card', 'data-state': 'confirm' },
+        h('div', { className: 'biru-head' }, h('span', { className: 'biru-badge' }, label), payload.uncertain ? '无法确定哪份是正文，请选择' : chooseOne ? '请选择一篇稿件' : '发现稿件'),
+        names.map((name, i) => h('label', { key: name, className: 'biru-file-choice', style: { display:'block', overflowWrap:'anywhere', padding:'6px 0', cursor:'pointer' } },
+          chooseOne && h('input', { type:'radio', name:ticket, checked:selected === i, onChange:() => select(i) }), ' ', /^(?:\/|[a-z]:)/iu.test(name) ? '工作区外 · ' + name : name)),
+        h('div', { className: 'biru-note' }, free ? '会话模型将读取全文，只对正文脱水。模型可能计费，原文件不变。' : mode.startsWith('plus-') ? '会话模型读取全文并精简正文，笔润只接收精简稿。模型费用另计，笔润按本次用量扣字。原文件不变。' : '会话模型读取全文定位正文，笔润只接收正文原文。模型费用另计，笔润按本次用量扣字。原文件不变。'),
+        h('div', { className:'biru-foot' }, h('button', { type:'button', className:'biru-btn', onClick:e => choose(e, -1) }, tr('card.cancel')),
+          h('button', { type:'button', className:'biru-btn', 'data-kind':'primary', disabled:selected < 0, onClick:e => choose(e, selected) }, free ? '脱水这篇' : '润色这篇')))
+    }
+
     function EnhancementChoice({ payload, label, tr, reload, exec, runMode, sessionId, messageId, notify }) {
       const [closed, setClosed] = useState(false)
       const [checked, setChecked] = useState(false)
@@ -1680,11 +1609,13 @@ dialog.biru-veil::backdrop{background:transparent}
       useLayoutEffect(() => {
         if (!sessionId || !args[1] || !paidMode(mode)) return
         const source = sourceKey(sessionId, args[1])
+        if (args[1].includes('~file:')) fileSources.add(source)
         if (running ? !inFlight.has(source) : mayHaveRun(payload)) submitted.add(source)
       }, [sessionId, args, mode, running, payload])
       const [elapsed, setElapsed] = useState(() => Date.now() - node.time)
       const [copied, setCopied] = useState(false)
       const [collapsed, setCollapsed] = useState(false)
+      const [more, setMore] = useState(false)
 
       useEffect(() => {
         if (!running) return undefined
@@ -1722,6 +1653,7 @@ dialog.biru-veil::backdrop{background:transparent}
       }, [running, generation, sessionId, mode, args, props.authCall])
       const live = running && preview?.id === args[2] && preview?.generation === generation ? preview : null
       const stage = live?.waiting > 0 ? props.tr('card.queue').replace('{n}', live.waiting)
+        : live?.stage === 'identify' || (!live?.stage && /~(?:auto|file):/u.test(args[1])) ? props.tr('card.identify')
         : live?.stage === 'dry' && live.dryChars ? props.tr('card.dryCount').replace('{n}', grouped(live.dryChars))
         : live?.stage === 'dry' || !paidMode(mode) ? props.tr('card.dry')
         : live?.stage === 'polish' ? props.tr('card.polish') + (Number.isFinite(live.percent) ? ' · ' + live.percent + '%' : '')
@@ -1773,7 +1705,7 @@ dialog.biru-veil::backdrop{background:transparent}
         const messageId = args[1]
         if (!mode || !messageId) return
         try {
-          await props.runMode(mode, sessionId, messageId)
+          await props.runMode(mode, sessionId, messageId.includes('~file:') ? messageId.split('~')[0] + '~pick' : messageId)
         } catch (failure) {
           props.notify(failure instanceof Error ? failure.message : props.tr('error.generic'))
         }
@@ -1800,6 +1732,7 @@ dialog.biru-veil::backdrop{background:transparent}
       }
 
       const label = MODE_KEY[mode] ? props.tr('mode.' + MODE_KEY[mode]) : mode
+      if (payload?.status === 'files') return h(FileChoice, { ...props, key: payload.ticket, payload, label, messageId: args[1] })
       if (payload?.status === 'confirm') return h(EnhancementChoice, { ...props, key: payload.decision, payload, label, messageId: args[1] })
       if (delivery && (!generation || (generation !== payload.generation &&
           generation.split(':')[0] === payload.generation?.split(':')[0]))) {
@@ -1811,7 +1744,7 @@ dialog.biru-veil::backdrop{background:transparent}
         settlement?.status === 'settled' || !requestId ? 'card.notDelivered'
           : payload.code === 'account_changed' ? 'card.changed'
           : payload.code === 'confirmation_expired' ? 'card.edited' : null)
-      const retryLabel = props.tr(whole ? 'card.newOrder' : 'card.retry')
+      const retryLabel = props.tr(paidMode(mode) ? 'card.newOrder' : 'card.retry')
       const canRetry = payload?.action !== 'blocked' && (!uncertain || ((whole || payload?.localId) && settlement?.status === 'settled'))
       const state = running ? 'running' : comparison ? payload.status : payload?.status === 'ok' ? 'ok' : payload?.status === 'cancelled' ? 'cancelled' : 'error'
       const head = h('div', { className: 'biru-head', 'data-state': state },
@@ -1829,8 +1762,10 @@ dialog.biru-veil::backdrop{background:transparent}
       if (live?.text) metrics.push(props.tr('card.live').replace('{n}', grouped(Array.from(live.text).length)))
       if (state === 'error' && payload?.sourceChars) metrics.push(props.tr('range.source').replace('{n}', grouped(payload.sourceChars)))
       const actions = []
-      if (payload?.free || (state === 'ok' && (payload.tier === 'free' || payload.tier === 'plus'))) {
-        metrics.push(Number.isFinite(payload.free?.tokens) ? props.tr('card.freeMeter').replace('{tokens}', grouped(payload.free.tokens)) : props.tr('card.freeMeterNoUsage'))
+      const extras = []
+      const meter = payload?.free ?? payload?.recognition
+      if (meter || (state === 'ok' && (payload.tier === 'free' || payload.tier === 'plus'))) {
+        metrics.push(Number.isFinite(meter?.tokens) ? props.tr('card.freeMeter').replace('{tokens}', grouped(meter.tokens)) : props.tr('card.freeMeterNoUsage'))
         if (payload.tier === 'free') metrics.push(props.tr('card.noQuota'))
       }
       const awaiting = delivery?.status === 'pending' && settlement?.status !== 'settled'
@@ -1838,12 +1773,14 @@ dialog.biru-veil::backdrop{background:transparent}
       if (paid || uncertain) {
         const meter = Number.isFinite(paid?.chargedChars) ? props.tr('card.paidMeter').replace('{charged}', grouped(paid.chargedChars)) : props.tr('card.pending')
         const copyNumber = event => { if (event.isTrusted) void check(true) }
-        if (!awaiting) metrics.push(knownCharge && requestId ? h(React.Fragment, null, meter,
-          h('button', { type: 'button', className: 'biru-linky', disabled: current?.busy, onClick: copyNumber },
-            props.tr(current?.busy ? 'panel.loading' : 'card.copyNumber'))) : meter)
+        if (!awaiting) metrics.push(meter)
+        if (knownCharge && requestId) (state === 'ok' ? extras : actions).push(
+          h('button', { key: 'number', type: 'button', className: 'biru-btn', disabled: current?.busy, onClick: copyNumber },
+            props.tr(current?.busy ? 'panel.loading' : 'card.copyNumber')))
         if (paid?.nearUnchanged) metrics.push(props.tr('card.nearUnchanged'))
         if (paid?.freeRetry) metrics.push(props.tr('reason.free_retry'))
-        if (paid?.chargeReason) metrics.push(props.tr('reason.' + paid.chargeReason))
+        if (paid?.chargeReason && paid.chargeReason !== 'charged' && !(paid.freeRetry && paid.chargeReason === 'free_retry') &&
+            !(paid.nearUnchanged && paid.chargeReason === 'near_unchanged')) metrics.push(props.tr('reason.' + paid.chargeReason))
         if (uncertain || (knownCharge && requestId)) {
           if (settlement?.status === 'pending') metrics.push(props.tr('card.waiting'))
           if (!requestId) metrics.push(props.tr('card.noNumber'))
@@ -1857,7 +1794,7 @@ dialog.biru-veil::backdrop{background:transparent}
           if (!awaiting) metrics.push(props.tr('card.help'))
           actions.push(h('button', { key: 'web', type: 'button', className: 'biru-btn', title: props.tr('card.help'), onClick: event => { if (event.isTrusted) props.openAccount() } }, props.tr('bar.openWeb')))
         }
-        if (paid?.recordId || uncertain) actions.push(h('button', { key: 'detail', type: 'button', className: 'biru-btn', onClick: () => props.openPanel(uncertain ? settlement?.recordId ?? null : paid.recordId, 'history') }, props.tr('card.history')))
+        if (paid?.recordId || uncertain) (state === 'ok' && !uncertain ? extras : actions).push(h('button', { key: 'detail', type: 'button', className: 'biru-btn', onClick: () => props.openPanel(uncertain ? settlement?.recordId ?? null : paid.recordId, 'history') }, props.tr('card.history')))
       }
       const downloadable = state === 'ok' && node.outcome.kind === 'success' && payload.v === 1 &&
         ACTIONS.some(action => action.mode === payload.mode && action.tier === payload.tier) &&
@@ -1885,10 +1822,13 @@ dialog.biru-veil::backdrop{background:transparent}
           h(Icon, { name: 'draft' }), h('span', null, props.tr('card.toDraft'))))
         if (canRetry) actions.push(h('button', { key: 'retry', type: 'button', className: 'biru-btn', 'data-kind': 'quiet', onClick: () => { void onRetry() } },
           h(Icon, { name: 'retry' }), h('span', null, retryLabel)))
-        actions.push(h('button', {
+        extras.push(h('button', {
           key: 'fold', type: 'button', className: 'biru-btn', 'data-kind': 'quiet',
           onClick: () => setCollapsed(value => !value),
-        }, h('span', null, collapsed ? props.tr('card.done') : props.tr('card.close'))))
+        }, h('span', null, collapsed ? props.tr('card.expand') : props.tr('card.close'))))
+        actions.push(h('button', { key: 'more', type: 'button', className: 'biru-btn', 'data-kind': 'quiet',
+          'aria-expanded': more, onClick: () => setMore(value => !value) }, props.tr('card.more')))
+        if (more) actions.push(...extras)
       }
       if (state === 'running') {
         actions.push(h('button', { key: 'cancel', type: 'button', className: 'biru-btn', 'data-kind': 'quiet', onClick: () => { void onCancel() } },
@@ -1908,12 +1848,7 @@ dialog.biru-veil::backdrop{background:transparent}
         }
       }
 
-      const notes = []
-      if (!awaiting && !whole && state === 'ok' && payload && payload.outChars > payload.sourceChars) notes.push(props.tr('card.tooLong'))
-      if (whole && (canRetry || comparison) && args[1]) metrics.push(props.tr('card.again'))
-      if (!running && !whole && canRetry && args[1] && mode.startsWith('polish-')) metrics.push(props.tr('card.cost'))
-      if (downloadable && !awaiting) metrics.push(props.tr('card.files'))
-      notes.push(...metrics)
+      const notes = state === 'ok' && !awaiting && !uncertain && metrics.length ? [metrics.join(' · ')] : metrics
 
       return h('div', { className: 'biru-card', 'data-state': state },
         head,
@@ -3317,7 +3252,7 @@ dialog.biru-veil::backdrop{background:transparent}
           h('div', { className: 'biru-panel' }, h('div', { className: 'biru-main' },
             h('h2', { className: 'biru-title' }, repeatTitle),
             h('p', { className: 'biru-sub', id: 'biru-repeat-cost' }, props.tr('repeat.reason'),
-              repeat.mode.startsWith('plus-') && ' ' + props.tr('repeat.model')),
+              ' ' + props.tr('repeat.model')),
             h('div', { className: 'biru-foot' },
               h('button', { type: 'button', className: 'biru-btn', onClick: closePanel }, props.tr('card.cancel')),
               h('button', { type: 'button', className: 'biru-btn', onClick: event => {
@@ -3338,48 +3273,16 @@ dialog.biru-veil::backdrop{background:transparent}
               h(AccountBody, { ...props, key: identity(), initialPage: panel.page, recordId: panel.recordId }))), hint)
         : null
 
-      const { raw, range, editing } = popState
-      const count = range ? rangeCount(raw.slice(range.start, range.end)) : 0
-      const adjust = () => {
-        pop.editing = true
-        cancelClosePop()
-        notifyPop()
-        requestAnimationFrame(() => {
-          const area = choices.current?.querySelector('textarea')
-          if (area && pop.range === range) {
-            area.focus()
-            area.setSelectionRange(editorOffset(raw, range.start), editorOffset(raw, range.end))
-          }
-        })
-      }
+      const { raw, range } = popState
       const popPanel = popState.open
         ? h('div', {
           ref: choices, id: 'biru-choices', className: 'biru-pop', role: 'dialog', 'aria-label': props.tr('strip.runLabel'), 'data-below': popState.below ? 'true' : 'false',
-          style: { width: POP_WIDTH, maxHeight:'calc(100dvh - 16px)', overflowY: editing ? 'auto' : undefined, left: popState.x, top: popState.y },
+          style: { width: POP_WIDTH, maxHeight:'calc(100dvh - 16px)', left: popState.x, top: popState.y },
           onKeyDown: moveChoice, onFocus: cancelClosePop,
           onBlur: event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget) && event.relatedTarget !== pop.anchor) closePop() },
           onPointerEnter: cancelClosePop,
           onPointerLeave: event => { if (event.pointerType === 'mouse') scheduleClosePop() },
         },
-          h('div', { className: 'biru-scope' },
-            h('span', { role: 'status' }, !raw ? props.tr('range.unavailable') : range.kind === 'manual' ? props.tr('range.manual') :
-              props.tr('range.' + range.kind) + ' · ' + props.tr('range.count').replace('{n}', grouped(count))),
-            raw ? h('button', { type: 'button', onClick: editing ? () => {
-              pop.editing = false; notifyPop()
-              requestAnimationFrame(() => choices.current?.querySelector('button')?.focus())
-            } : adjust, disabled: editing && count < 20 }, props.tr(editing ? 'range.done' : 'range.adjust')) : null),
-          editing ? h('div', { className: 'biru-range-edit' },
-            h('label', null, props.tr('range.help'), h('textarea', { value: raw, readOnly: true, spellCheck: false,
-              onKeyDown: e => { if (e.key !== 'Escape') e.stopPropagation() },
-              onSelect: e => {
-                const {selectionStart:start, selectionEnd:end} = e.currentTarget
-                if (!pop.editing) return
-                pop.range = {start: sourceOffset(raw, start), end: sourceOffset(raw, end), kind: end > start ? 'selected' : 'manual'}
-                notifyPop()
-              } })),
-            h('button', { type:'button', onClick: () => {
-              pop.range = detectRange(raw); pop.editing = false; notifyPop()
-            } }, props.tr('range.reset'))) :
           h('div', { className: 'biru-pop-grid' },
             ['free', 'polish', 'plus'].map(tier => h('div', {
               key: 'h' + tier, className: 'biru-pop-col', 'data-tier': tier,
@@ -3388,7 +3291,7 @@ dialog.biru-veil::backdrop{background:transparent}
               const action = ACTIONS.find(candidate => candidate.mode === tier + '-' + genre)
               return h('button', {
                 key: action.mode, type: 'button', className: 'biru-pop-cell', 'data-tier': tier,
-                'aria-label': props.tr(action.name), 'aria-description': props.tr('pop.desc.' + action.mode),
+                'aria-label': props.tr(action.name), 'aria-description': props.tr(range.kind === 'selected' && tier === 'polish' ? 'pop.selected' : 'pop.desc.' + action.mode),
                 'aria-pressed': preview ? preview === action.mode : undefined,
                 onPointerDown: event => { touch.current = event.pointerType === 'touch' },
                 onClick: event => {
@@ -3397,14 +3300,14 @@ dialog.biru-veil::backdrop{background:transparent}
                     return
                   }
                   if (!raw) return props.notify(props.tr('range.unavailable'))
-                  if (count < 20) return adjust()
+                  if (range.kind === 'manual') return props.notify(props.tr('range.invalid'))
                   const snapshot = {raw,range,sessionId:popState.sessionId,messageId:popState.messageId}
                   closePop()
                   restoreFocus(activeAnchor)
                   void submitRange(props, action.mode, snapshot)
                 },
               }, props.tr('pop.' + genre), h('span', { className: 'biru-pop-desc', 'aria-hidden': true },
-                props.tr('pop.desc.' + action.mode), preview === action.mode ? props.tr('pop.confirm') : null))
+                props.tr(range.kind === 'selected' && tier === 'polish' ? 'pop.selected' : 'pop.desc.' + action.mode), preview === action.mode ? props.tr('pop.confirm') : null))
             }))),
           h('div', { className: 'biru-pop-foot' },
             h('button', {
@@ -3592,7 +3495,6 @@ dialog.biru-veil::backdrop{background:transparent}
             cancelClosePop()
             pop.raw = null
       pop.range = null
-      pop.editing = false
       pop.anchor = null
             pop.open = false
             panel.repeat?.resolve(false)
@@ -3628,6 +3530,11 @@ dialog.biru-veil::backdrop{background:transparent}
           if (!sessionId || !messageId) return
           const paid = paidMode(mode)
           const source = sourceKey(sessionId, messageId)
+          // 文件确认已包含本次费用。旧句柄只能用一次，重试先重新列出候选。
+          const approvedFile = !choice && /~file:[a-f0-9-]{36}$/.test(messageId)
+          const pickFile = !choice && (messageId.includes('~pick') ||
+            (messageId.includes('~auto:') && fileSources.has(source) && submitted.has(source)))
+          if (pickFile) messageId = messageId.split('~')[0] + '~pick'
           const guard = paid ? source : mode + source
           if (inFlight.has(guard)) { notify('正在处理，请稍候'); return }
           inFlight.add(guard)
@@ -3641,7 +3548,7 @@ dialog.biru-veil::backdrop{background:transparent}
             // 首次没有快照时合并读取。之后沿用点击时的代次，避免旧窗口借新账号提交。
             const expected = paid ? (account.data ?? await reload(true))?.generation : null
             if (paid && (!expected || account.data?.generation !== expected)) return notify(tr('repeat.changed'))
-            if (paid && submitted.has(source) && (!choice || continuations.get(source) !== choice.decision)) {
+            if (paid && !approvedFile && !pickFile && submitted.has(source) && (!choice || continuations.get(source) !== choice.decision)) {
               const current = await reload()
               if (!current || current.generation !== expected) return notify(tr('repeat.changed'))
               if (!current.loggedIn) return openPanel()
@@ -3654,6 +3561,7 @@ dialog.biru-veil::backdrop{background:transparent}
             const order = choice ? choice.requestId + ' ' + choice.decision : newId() + (paid ? ' g:' + expected : '')
             sent = true
             const result = parsePayload(await exec(sessionId, '/biru-polish ' + mode + ' ' + messageId + ' ' + order))
+            if (approvedFile) fileSources.add(source)
             if (paid && mayHaveRun(result)) submitted.add(source)
             if (paid && result?.status === 'confirm') continuations.set(source, result.decision)
           } catch (failure) {

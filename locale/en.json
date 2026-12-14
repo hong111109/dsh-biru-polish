@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Biru",
-    "description": "Revise an existing article or story under a reply. No Biru account or subscription is needed to condense. De-water sends it to the current model once more, which may cost extra. Polish sends the original to Biru. Deep polish runs De-water first and sends the shorter draft to Biru. Both polishing modes use character credits. Sign in under Settings → Biru. Check usage before retrying a dropped request. Disabling removes the controls. Drafts may remain in chat history.",
+    "description": "Revise an existing article or story under a reply. No Biru account or subscription is needed to condense. Without a selection, your chat model locates the draft. Detection and condensing may incur model fees. Polish sends the extracted draft to Biru. Deep polish runs De-water first and sends the shorter draft to Biru. Both polishing modes use character credits. Sign in under Settings → Biru. Check usage before retrying a dropped request. Disabling removes the controls. Drafts may remain in chat history.",
     "detail": "docs/preview.md"
   },
   "panel": {

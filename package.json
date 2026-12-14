@@ -1,6 +1,6 @@
 {
   "name": "dsh-biru-polish",
-  "version": "1.0.2",
+  "version": "1.0.7",
   "private": true,
   "engines": {
     "dsh": "0.2.3-alpha.2 || 0.3.0-rc.1 || 0.3.0-rc.2"
@@ -25,6 +25,7 @@
     "lib/compose.js",
     "lib/prompts.js",
     "lib/range.js",
+    "lib/files.js",
     "prompts/article.md",
     "prompts/novel.md",
     "cordis.patch.yml",

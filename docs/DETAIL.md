@@ -4,9 +4,15 @@
 
 ## 选择正文
 
-先选中回复中的一段文字，再移到「润」。浮板显示「已选」和字数。未选文字时，笔润会按标题、分隔线和附注识别正文。「整条回复」表示将处理这条回复的全部文本。点「调整范围」可查看原文并重新拖选，按「用这段」后再选操作。
+直接在朱砂红「润」印章中选择操作。未选文字时，当前会话模型会读取这一条回复，识别一篇连续正文。普通润色只让模型返回行号，由插件截取原文。脱水和增强润色在同一次模型调用中识别并精简。模型可能误判，也可能单独计费。
 
-多篇稿件、重复选文或格式不明确时，请先选出一段连续正文。正文与显示的字数以浮板为准，最终扣字以实际结算为准。会话模型 tokens 包含输入和输出。增强润色先核对额度，再调用会话模型脱水。普通润色和增强润色都使用网页版的润色服务。卡片显示当前阶段和服务返回的进度，收到成稿片段后逐步显示。失败后请先查原单，避免重复消耗。
+只想处理一部分时，先在原回复中选中至少 20 字再打开印章。普通润色直接提交选区，脱水和增强润色只精简选区。选区无法唯一匹配时请重选。模型未找到正文或返回无效范围时，插件停止处理，不向笔润送稿。付费操作沿用网页版润色服务，成稿逐步显示。断线后先查用量再重试。
+
+## 文件成稿
+
+回复中有 Markdown 本地文件链接时，插件最多列出 12 个候选，支持任意名称的 UTF-8 文本（md、markdown、txt，最多 512 KiB）。会话模型优先寻找回复中的正文，再根据交付说明和文件名推荐稿件。无法判断时请手选。模型若明确判断没有稿件或给出错误编号，操作会停止。插件不扫描目录。工作区外仅支持显式绝对路径，请核对完整路径。确认限 5 分钟。
+
+确认后，当前会话模型会读取选中文件的全文，可能另行计费。普通润色由程序按模型给出的行号截取原文。增强润色和免费脱水在同一次文件内容调用中识别并精简正文。仅付费操作将截取的正文或精简稿送交笔润。文件选稿与正文识别合计通常调用两次会话模型。原文件保持不变。模型可能误判，含敏感材料的文件请勿提交。脱水字数上限按识别前输入计算。
 
 ## 安装与停用
 
@@ -35,10 +41,12 @@
 | 操作 | 稿件交给谁处理 | 可能产生的费用 |
 |---|---|---|
 | 脱水 | 当前会话模型额外处理一次 | 模型服务商可能计费，笔润不扣字 |
-| 润色 | 笔润服务 | 按笔润服务结算扣字 |
+| 润色 | 自动识别后截取原文，或直接使用选区 | 自动识别可能产生模型费用，笔润按服务结算扣字 |
 | 增强润色 | 当前会话模型先精简，再将精简稿交给笔润服务 | 模型用量和笔润实扣分别计算 |
 
-完整成稿卡上的「下载 TXT」会请求浏览器下载 UTF-8 纯文本，内容与「复制」一致。请查看下载记录，未下载时可直接复制。文件由你自行保管，退出账号不会删除。
+完整成稿卡的「更多」中可查看用量、复制可用的请求号或收起正文。再次润色可能重新计费，文件稿在选稿时一并确认。余额不足时会另行提示模型费用风险。
+
+「下载」会请求浏览器下载 UTF-8 纯文本，内容与「复制」一致。请查看下载记录，未下载时可直接复制。文件由你自行保管，退出账号不会删除。
 
 请只处理你有权提供给相应服务的文本。核对成稿中的人名、数字与对白后再使用。账号页面提供用户协议与隐私政策。
 
@@ -75,10 +83,10 @@ Open Biru under a completed reply and choose an article or fiction action. On to
 De-water and Deep polish stop if the current chat’s provider or model cannot be identified. Polish and Deep polish require sign-in and available credits.
 
 - De-water sends the reply to the current model once more. The model provider may charge for this request. Biru deducts no characters.
-- Polish sends the reply to Biru and uses your character quota as settled by the service.
+- Polish sends the exact selection to Biru. Without a selection the current chat model reads the reply and returns line numbers. The plugin extracts the original lines. Detection may cost extra. If no draft is found, no text goes to Biru.
 - Deep polish sends the reply to the current model, then sends its condensed draft to Biru. Both costs can apply.
 
-On a completed card, Download TXT requests a UTF-8 text file with the same contents as Copy. Check your downloads. If the file is missing, copy the draft. Keep downloaded files safe. Signing out won’t delete them.
+On a completed card, Download requests a UTF-8 text file with the same contents as Copy. Check your downloads. If the file is missing, copy the draft. Keep downloaded files safe. Signing out won’t delete them.
 
 Only submit text you may share with the respective services. Check names, numbers and dialogue before using a draft. Terms and privacy information are available on the account page.
 

@@ -11,7 +11,8 @@
  */
 
 import os from 'node:os'
-import { detectRange } from './lib/range.js'
+import { draftFiles } from './lib/files.js'
+import { manuscriptTask } from './lib/range.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { ApiError, createBiruClient } from './lib/api.js'
 import { createDeliveries } from './lib/delivery.js'
@@ -400,26 +401,18 @@ function createAccounts({ ctx, api }) {
   return { generation, read, startSignIn, isCurrentIntent: intent => intent === authIntent, clear, save, clearIfAccess, accessToken, snapshot, logout }
 }
 
-/**
- * 免费档：用当前会话模型跑提示词。
- * @param {object} ctx - 插件上下文
- * @param {object} agent - 发起命令的 agent
- * @param {'article'|'novel'} kind - 体裁
- * @param {string} text - 原文
- * @param {AbortSignal} signal - 取消信号
- * @param {string} prompt - 已读取的提示词
- * @param {boolean} enhancing - 增强模式仅允许完整输出进入付费链路
- * @returns {Promise<{text: string, model: string, provider: string, tokens: number|null}>} 成稿
- */
-async function runFree(ctx, agent, kind, text, signal, prompt, enhancing, onChunk) {
+// Ordinary polish asks only for boundaries. Condensing shares that same model call.
+async function prepareManuscript(ctx, agent, spec, text, signal, prompt, auto, onChunk, candidates) {
+  const { kind } = spec
   // 正文只交给当前会话选定的服务商和模型，不能用全局默认值补齐缺失字段。
   const { provider, model } = agent.session.requestHeader()?.config ?? {}
   if (typeof provider !== 'string' || typeof model !== 'string' || !provider.trim() || !model.trim()) {
     throw new BiruError('no_route', '无法确认当前会话的模型，未发送稿件。请在会话中选好模型后重试。')
   }
 
+  const task = auto ? manuscriptTask(text, kind, prompt, candidates) : null
   const { title, body } = splitTitle(text)
-  const input = stripDividerLines(body.trim().length > 0 ? body : text, kind)
+  const input = task?.input ?? stripDividerLines(body.trim().length > 0 ? body : text, kind)
   if (input.trim().length === 0) throw new BiruError('empty', '这条回复没有可以整理的正文。')
 
   let raw = ''
@@ -428,12 +421,12 @@ async function runFree(ctx, agent, kind, text, signal, prompt, enhancing, onChun
   for await (const chunk of ctx.llm.stream({
     provider,
     model,
-    system: prompt,
+    system: task?.system ?? prompt,
     messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
     sessionId: agent.session.id,
     signal,
   })) {
-    if (chunk.type === 'text-delta') { raw += chunk.text; onChunk(chunk.text) }
+    if (chunk.type === 'text-delta') { raw += chunk.text; onChunk(auto ? raw.slice(raw.indexOf('\n') < 0 ? raw.length : raw.indexOf('\n') + 1) : raw) }
     else if (chunk.type === 'usage') usage = chunk.usage
     else if (chunk.type === 'finish') finish = chunk.reason
   }
@@ -442,15 +435,22 @@ async function runFree(ctx, agent, kind, text, signal, prompt, enhancing, onChun
   if (finish && finish.kind === 'max-tokens') {
     throw new BiruError('truncated', '模型输出被截断了，请把这段拆短一点再试。', 'retry')
   }
-  if (finish?.kind === 'error' || (enhancing && finish?.kind !== 'stop')) {
+  if (finish?.kind === 'error' || ((auto || spec.tier === 'plus') && finish?.kind !== 'stop')) {
     throw new BiruError('model_failed', '模型未完整输出，请重试。', 'retry')
   }
 
-  const cleaned = cleanOutput(raw)
-  if (cleaned.length === 0) throw new BiruError('empty_output', '模型没有产出可用的正文，请重试。', 'retry')
-
+  const result = task ? task.parse(raw) : { source: text, draft: raw }
+  if (result && 'indices' in result) return result
+  if (!result || charCount(result.source.trim()) < MIN_CHARS) {
+    throw new BiruError('no_manuscript', raw.trim() === 'NONE' ? '未找到可润色的正文。请在原回复中选中正文再试。' : '无法确认正文范围。请在原回复中选中至少 20 字再试。')
+  }
+  const cleaned = prompt ? cleanOutput(result.draft) : result.source
+  if (prompt && (charCount(cleaned.trim()) < MIN_CHARS || /^(?:NONE|BODY |\[\d+,\s*")/mu.test(cleaned))) {
+    throw new BiruError('empty_output', '未得到有效的脱水稿，请选中正文再试。')
+  }
   return {
-    text: assembleOutput(title, cleaned),
+    source: result.source,
+    text: auto ? cleaned : assembleOutput(title, cleaned),
     provider,
     model,
     tokens: usage && Number.isFinite(usage.outputTokens) && Number.isFinite(usage.inputTokens)
@@ -514,6 +514,7 @@ export function apply(ctx, config = {}) {
   /** requestId → AbortController，取消命令按这个表打断在途请求。 */
   const running = new Map()
   const previews = new Map()
+  const files = draftFiles(ctx)
   // 同一回复、模式仅保留最近一次确认。原文和余额不写入确认命令。
   const proposals = new Map()
   const segments = new Intl.Segmenter('zh-CN', { granularity: 'grapheme' })
@@ -571,22 +572,34 @@ export function apply(ctx, config = {}) {
     const rejectRange = () => ({ kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'range_required',
       message: '未发送。请从原回复的「润」重新选择正文范围。', action: 'blocked' }) })
     if (raw === undefined || extra !== undefined) return rejectRange()
-    let original
-    if (range !== undefined) {
-      const match = /^(\d{1,9}):(\d{1,9}):([a-f0-9]{64})$/.exec(range)
-      if (!match || createHash('sha256').update(raw).digest('hex') !== match[3]) return rejectRange()
-      const start = Number(match[1]), end = Number(match[2])
-      if (start >= end || end > raw.length) return rejectRange()
-      original = raw.slice(start, end)
-      if (/[\uD800-\uDFFF]/u.test(original)) return rejectRange()
-    } else {
-      const auto = detectRange(raw)
-      if (auto.kind === 'manual') return rejectRange()
-      original = raw.slice(auto.start, auto.end)
+    // A picker command can only return a fresh proposal. Never read, run a model or send here.
+    if (range === 'pick') {
+      const options = files.candidates(session, raw)
+      const generation = accounts.generation()
+      if (!options || (spec.tier !== 'free' && marker !== 'g:' + generation)) return rejectRange()
+      return files.offer(session, baseId, mode, raw, generation, options, options.names.map((_, i) => i + 1))
     }
-    const source = original.trim()
-    const sourceChars = charCount(source)
-    if (sourceChars < MIN_CHARS) {
+    let original = raw
+    const auto = range === undefined || range.startsWith('auto:')
+    const handle = /^file:([a-f0-9-]{36})$/.exec(range)?.[1]
+    if (!handle && range !== undefined) {
+      const digest = createHash('sha256').update(raw).digest('hex')
+      if (auto) {
+        if (range !== `auto:${digest}`) return rejectRange()
+      } else {
+        const match = /^sel:(\d{1,9}):(\d{1,9}):([a-f0-9]{64})$/.exec(range)
+        if (!match || digest !== match[3]) return rejectRange()
+        const start = Number(match[1]), end = Number(match[2])
+        if (start >= end || end > raw.length) return rejectRange()
+        original = raw.slice(start, end)
+        if (/[\uD800-\uDFFF]/u.test(original)) return rejectRange()
+      }
+    }
+    let source = original.trim()
+    let sourceChars = charCount(source)
+    const candidates = auto && raw.includes('](') ? files.candidates(session, raw) : null
+    const identify = auto || Boolean(handle)
+    if (!handle && !candidates && sourceChars < MIN_CHARS) {
       return { kind: 'error', text: JSON.stringify({ v: 1, mode, status: 'error', code: 'too_short', message: '这条回复太短（不足 ' + MIN_CHARS + ' 字），不用整理。', action: null }) }
     }
     const controller = new AbortController()
@@ -604,6 +617,7 @@ export function apply(ctx, config = {}) {
     if (requestId) previews.set(requestId, preview)
     let sent = false
     let chargedRequestId
+    let recognition
     let freeInfo = null
     try {
       const checkActive = () => {
@@ -630,6 +644,18 @@ export function apply(ctx, config = {}) {
       if (scope) proposals.delete(scope)
       if (decision && (proposal.expires <= Date.now() ||
           proposal.digest !== createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex'))) throw expired()
+      let fileBinding
+      if (handle) {
+        if ((spec.tier !== 'free' && !bound && !decision) || (decision && proposal.fileBinding?.handle !== handle)) throw expired()
+        const file = await files.read(handle, session, baseId, mode, raw, generation, controller.signal, decision ? proposal.fileBinding : undefined).catch(() => null)
+        checkActive()
+        if (!file) throw new BiruError('file_unavailable', '无法读取成稿或确认已过期。请检查文件权限、大小和 UTF-8 编码，从「润」重新选择。')
+        original = file.text
+        source = original.trim()
+        sourceChars = charCount(source)
+        if (sourceChars < MIN_CHARS) throw new BiruError('too_short', '文件正文不足 20 字。')
+        fileBinding = file.binding
+      }
       if (spec.tier !== 'polish' && sourceChars > freeCharsLimit) {
         throw new BiruError('text_too_long', `这条回复超过脱水上限 ${freeCharsLimit} 字，请拆开处理。`)
       }
@@ -675,28 +701,36 @@ export function apply(ctx, config = {}) {
           const expires = Date.now() + 5 * 60_000
           for (const [key, value] of proposals) if (value.expires <= Date.now()) proposals.delete(key)
           const order = requestId || randomUUID()
-          proposals.set(scope, { id, expires, generation, sessionId: session.id, requestId: order, balance: balance.availableChars,
+          proposals.set(scope, { id, expires, fileBinding, generation, sessionId: session.id, requestId: order, balance: balance.availableChars,
             digest: createHash('sha256').update(JSON.stringify([messageId, raw])).digest('hex') })
           return { kind: 'success', text: JSON.stringify({ v: 1, mode, status: 'confirm', sourceChars: estimate,
             generation, expires, decision: id, requestId: order, message: '请在笔润卡片确认会话模型费用后继续。' }) }
         }
       }
       let working = source
-      if (spec.tier === 'free' || spec.tier === 'plus') {
-        const prompt = await loadPrompt(spec.kind)
-        if (prompt === null) {
-          throw new BiruError('prompt_missing', '提示词未安装（prompts/' + spec.kind + '.md），这一档暂时不可用。')
-        }
+      if (identify || spec.tier !== 'polish') {
+        const prompt = spec.tier === 'polish' ? null : await loadPrompt(spec.kind)
+        if (!prompt && spec.tier !== 'polish') throw new BiruError('prompt_missing', '脱水提示词未安装。')
         checkActive()
-        if (scope && ((decision && proposal.expires <= Date.now()) || sourceOf(session, baseId) !== raw)) throw expired()
-        preview.stage = 'dry'
-        const free = await runFree(ctx, invocation.agent, spec.kind, working, controller.signal, prompt, spec.tier === 'plus', chunk => {
+        if ((decision && proposal.expires <= Date.now()) || sourceOf(session, baseId) !== raw) throw expired()
+        preview.stage = identify ? 'identify' : 'dry'
+        const result = await prepareManuscript(ctx, invocation.agent, spec, identify ? original : source, controller.signal, prompt, identify, draft => {
           checkActive()
-          preview.dryChars += Array.from(chunk).length
-        })
-        working = free.text
-        freeInfo = { provider: free.provider, model: free.model, tokens: free.tokens }
-        await noteFree(spec.kind)
+          if (prompt && draft) {
+            preview.stage = 'dry'
+            preview.dryChars = draft.length
+          }
+        }, candidates)
+        checkActive()
+        if (sourceOf(session, baseId) !== raw) throw expired()
+        if ('indices' in result) return files.offer(session, baseId, mode, raw, generation, candidates, result.indices)
+        sourceChars = charCount(result.source.trim())
+        working = result.text
+        const meter = { provider: result.provider, model: result.model, tokens: result.tokens }
+        if (prompt) {
+          freeInfo = meter
+          await noteFree(spec.kind)
+        } else recognition = meter
       }
 
       let paidInfo = null
@@ -710,7 +744,7 @@ export function apply(ctx, config = {}) {
         if (sourceOf(session, baseId) !== raw) throw expired()
         preview.stage = 'polish'
         sent = true
-        const paid = await api.polish({ token, mode: spec.kind, text: spec.tier === 'plus' ? working : original,
+        const paid = await api.polish({ token, mode: spec.kind, text: spec.tier === 'plus' || identify ? working : original,
           signal: controller.signal, onId: id => { chargedRequestId = id },
           onProgress: update => { checkActive(); Object.assign(preview, update) } })
         checkActive()
@@ -735,13 +769,18 @@ export function apply(ctx, config = {}) {
         sourceChars,
         outChars: charCount(working),
         ms: Date.now() - started,
+        recognition,
         free: freeInfo,
         paid: paidInfo,
         generation: paidInfo?.delivery ? generation : undefined,
       }
       return { kind: 'success', text: JSON.stringify(payload) }
     } catch (failure) {
+      if (handle && failure?.code === 'no_manuscript') {
+        failure = new BiruError('no_manuscript', '文件中未识别到连续正文，未送去润色。请将正文单独贴到回复里再试。')
+      }
       const payload = failureOf(failure, mode)
+      if (recognition) payload.recognition = recognition
       if (freeInfo) payload.free = freeInfo
       if (sent) payload.localId = requestId
       if (failure instanceof ApiError && ((failure.code === 'busy' && [409, 429].includes(failure.status)) ||
@@ -756,7 +795,7 @@ export function apply(ctx, config = {}) {
         payload.requestId = chargedRequestId
         payload.message = '结算尚未确认，请先查询，避免重复扣字。'
       }
-      payload.sourceChars = sourceChars
+      if (!auto || recognition || freeInfo) payload.sourceChars = sourceChars
       payload.ms = Date.now() - started
       return { kind: 'error', text: JSON.stringify(payload) }
     } finally {
@@ -1065,7 +1104,7 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  ctx.effect(() => registerAuthRpc(ctx, { api, accounts, deliveries, previews, ensureDevice, accountStatus, handleAccount,
+  ctx.effect(() => registerAuthRpc(ctx, { api, accounts, deliveries, previews, files, ensureDevice, accountStatus, handleAccount,
     async orders(token) {
       const list = await api.listOrders(token)
       if (!Array.isArray(list?.orders)) throw new ApiError(502, 'bad_payload', '暂时无法读取订单。')
@@ -1100,6 +1139,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => {
     for (const controller of running.values()) controller.abort()
     running.clear()
+    files.clear()
     proposals.clear()
     deliveries.clear()
   }, 'biru-polish: in-flight requests')
