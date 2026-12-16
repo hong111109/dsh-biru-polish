@@ -20,7 +20,7 @@
 
 脱水和增强润色仅使用当前会话指定的服务商和模型完成精简。无法确认二者时停止，稿件不会改投全局默认模型。
 
-插件清单允许 DeepSeek Harness 0.2.3-alpha.2、0.3.0-rc.1 和 0.3.0-rc.2。在「插件」中选择「添加插件」，填写已解压且含有插件清单的目录，核对来源，再安装并启用。若已装同名包，先退出笔润账号，保留原包，卸载后再安装。需要恢复时用同样步骤装回原包。
+插件清单允许 DeepSeek Harness 0.2.3-alpha.2、0.3.x（含 0.3.0-rc.1 起的候选版）。在「插件」中选择「添加插件」，填写已解压且含有插件清单的目录，核对来源，再安装并启用。若已装同名包，先退出笔润账号，保留原包，卸载后再安装。需要恢复时用同样步骤装回原包。
 
 在「设置 → 笔润」登录，无需创建聊天会话。润色和增强润色需要登录并有可用额度。看到「注册」时，按提示验证邮箱与手机并设置密码。仅显示邮箱验证码时，新邮箱首次验证即注册，登录后按提示补绑手机。使用旧版服务时，已登录网页版可从账号菜单选「登录其他设备」，在插件中输入 5 分钟内有效的 8 位一次性码。
 
@@ -64,7 +64,7 @@ Biru revises existing drafts. Choose De-water to condense a reply without a Biru
 
 Opening the account panel contacts the production site by default.
 
-The manifest allows DeepSeek Harness 0.2.3-alpha.2, 0.3.0-rc.1 and 0.3.0-rc.2. In Plugins, choose Add plugin, enter the extracted package directory, check the source, then install and enable the plugin. Keep the extracted directory in place. Keep the previous package if you plan to roll back. To switch builds, sign out of Biru, uninstall the current package and install the desired one.
+The manifest allows DeepSeek Harness 0.2.3-alpha.2, 0.3.x (including 0.3.0 candidates from rc.1). In Plugins, choose Add plugin, enter the extracted package directory, check the source, then install and enable the plugin. Keep the extracted directory in place. Keep the previous package if you plan to roll back. To switch builds, sign out of Biru, uninstall the current package and install the desired one.
 
 Open Settings → Biru to sign in without starting a chat. If registration is available, verify your email and phone and set a password. With email codes only, verifying a new email creates an account. Link your phone if prompted. On older services, choose Sign in on another device on Biru web and enter the eight-digit code in the plugin within five minutes.
 

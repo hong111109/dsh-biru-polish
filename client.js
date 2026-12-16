@@ -3528,6 +3528,9 @@ dialog.biru-veil::backdrop{background:transparent}
          */
         const runMode = async (mode, sessionId, messageId, choice) => {
           if (!sessionId || !messageId) return
+          if (typeof ctx.remote?.commands?.execute !== 'function') {
+            return notify('笔润无法连接当前会话，未提交。请检查 DSH 兼容性。')
+          }
           const paid = paidMode(mode)
           const source = sourceKey(sessionId, messageId)
           // 文件确认已包含本次费用。旧句柄只能用一次，重试先重新列出候选。
@@ -3602,33 +3605,42 @@ dialog.biru-veil::backdrop{background:transparent}
           loadConsents,
         })
 
-        ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
+        // Keep independent slots available when an optional host surface disappears.
+        const attach = (name, register) => {
+          const warn = () => console.warn('[Biru] Unavailable DSH slot:', name)
+          try {
+            return ctx.slots.inject(name, () => {
+              try { return register() } catch { warn() }
+            })
+          } catch { warn() }
+        }
+        attach('conversation.chat.assistant-actions', () => ctx.slots.register({
           name: 'conversation.chat.assistant-actions',
           id: 'biru-polish',
           order: 20,
           inject: face,
         }, ActionStrip))
 
-        ctx.slots.inject('conversation.chat.commandview', () => ctx.slots.register({
+        attach('conversation.chat.commandview', () => ctx.slots.register({
           name: 'conversation.chat.commandview',
           key: 'biru-polish',
           inject: face,
         }, ResultRow))
 
-        ctx.slots.inject('conversation.chat.commandview', () => ctx.slots.register({
+        attach('conversation.chat.commandview', () => ctx.slots.register({
           name: 'conversation.chat.commandview',
           key: 'biru-account',
           inject: face,
         }, AccountRow))
 
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+        attach('shell.overlay', () => ctx.slots.register({
           name: 'shell.overlay',
           id: 'biru-polish-panel',
           order: 120,
           inject: () => face(null),
         }, PanelHost))
 
-        ctx.slots.inject('settings.section', () => ctx.slots.register({
+        attach('settings.section', () => ctx.slots.register({
           name: 'settings.section',
           id: 'biru',
           order: 90,
